@@ -1,0 +1,12 @@
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocks the runtime thread; use tokio::time::sleep" },
+    { path = "std::env::set_var", reason = "unsound in a multi-threaded process" },
+    { path = "std::env::remove_var", reason = "unsound in a multi-threaded process" },
+]
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "poisons and cannot be held across await; use parking_lot::Mutex" },
+    { path = "std::sync::RwLock", reason = "poisons and cannot be held across await; use parking_lot::RwLock" },
+]
+
+doc-valid-idents = ["..", "ACMEv2", "DigitalOcean"]

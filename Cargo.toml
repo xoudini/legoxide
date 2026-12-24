@@ -1,0 +1,89 @@
+[package]
+name = "legoxide"
+description = "Async ACME (RFC 8555) client with DNS-01, HTTP-01 and TLS-ALPN-01 solvers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/xoudini/legoxide"
+keywords = ["acme", "letsencrypt", "tls", "certificate", "async"]
+categories = ["web-programming", "cryptography"]
+include = ["/src", "/examples", "!/examples/pebble.rs", "/README.md", "/LICENSE", "/NOTICE"]
+
+[features]
+default = ["dns-01"]
+
+dns-01 = ["dep:hickory-resolver"]
+
+# The lowest versions that the crate builds and passes its tests with, as
+# `cargo generate-lockfile -Z direct-minimal-versions` selects them.
+[dependencies]
+async-trait = "0.1.67"
+base64 = "0.23"
+bytes = "1.7.1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+hex = "0.4"
+http = "1"
+http-body-util = "0.1.2"
+hyper = { version = "1.6", features = ["http1", "server"] }
+hyper-rustls = { version = "0.27.7", default-features = false, features = ["http1", "ring", "tls12"] }
+hyper-util = { version = "0.1.12", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
+instant-acme = { version = "0.8.5", default-features = false, features = ["ring"] }
+parking_lot = "0.12"
+pem = "4"
+rcgen = { version = "0.14.7", features = ["zeroize"] }
+ring = "0.17.12"
+rustls = { version = "0.23.27", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+secrecy = "0.10"
+serde = { version = "1.0.220", features = ["derive"] }
+serde_json = "1.0.78"
+tokio = { version = "1.36", features = ["rt", "net", "sync", "time", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tower-service = "0.3"
+tracing = "0.1.35"
+hickory-resolver = { version = "0.26", optional = true }
+x509-parser = "0.18"
+zeroize = "1.7"
+
+[dev-dependencies]
+anyhow = "1"
+test-log = { version = "0.2.10", default-features = false, features = ["trace"] }
+tokio = { version = "1.36", features = ["full", "test-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "dns-01"
+required-features = ["dns-01"]
+
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+exit = "deny"
+expect_used = "warn"
+mem_forget = "deny"
+panic = "warn"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+
+inline_always = "allow"
+items_after_statements = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+option_if_let_else = "allow"
+significant_drop_tightening = "allow"

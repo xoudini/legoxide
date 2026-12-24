@@ -1,0 +1,72 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
+// Test code uses `unwrap`/`panic!` freely; production keeps the strict profile.
+#![cfg_attr(test, allow(clippy::expect_used, clippy::panic, clippy::unwrap_used))]
+
+//! An async ACME v2 ([RFC 8555](https://www.rfc-editor.org/rfc/rfc8555.html)) client for issuing
+//! and revoking certificates. Create or load an [`Account`], then [order](Account::order) a
+//! [`Certificate`] with the [solvers](solver) that may answer for its names. The protocol itself
+//! is [instant-acme](https://docs.rs/instant-acme)'s.
+//!
+//! # Example
+//!
+#![cfg_attr(
+    feature = "dns-01",
+    doc = concat!("```no_run\n", include_str!("../examples/dns-01.rs"), "```")
+)]
+#![cfg_attr(
+    not(feature = "dns-01"),
+    doc = concat!("```no_run\n", include_str!("../examples/http-01.rs"), "```")
+)]
+//!
+//! # Platforms
+//!
+//! Linux and macOS. Windows is untested, and key files are not restricted to their owner there.
+//!
+//! # Trust and proxies
+//!
+//! The CA and the DNS providers are verified against the system's trust store, to which
+//! [`AccountBuilder::root_certificates`] adds for a CA with a private root. On Linux the store is
+//! the certificates in the usual places, or those that `SSL_CERT_FILE` and `SSL_CERT_DIR` name.
+//! On a system without any, such as a bare container image, making an account or a DNS provider
+//! fails with "No CA certificates were loaded from the system"; for an account, added roots are
+//! enough.
+//!
+//! Requests go through the proxy that `HTTPS_PROXY` or `ALL_PROXY` names, unless `NO_PROXY`
+//! exempts their host. It has to be an `http://` proxy: another kind is refused.
+//!
+//! # Crypto
+//!
+//! Everything runs on [ring](https://docs.rs/ring). It is handed to rustls explicitly, and no
+//! process-wide `CryptoProvider` is installed, but the crate does turn on rustls's `ring` feature.
+//! An application that also has `aws-lc-rs` on, which is rustls's default, must therefore
+//! [install a provider](https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default)
+//! before it builds a rustls configuration that names none.
+
+mod account;
+mod certificate;
+mod error;
+mod http;
+mod key;
+mod order;
+pub mod solver;
+mod x509;
+
+pub(crate) const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+
+/// The crypto of every TLS connection, handed to rustls explicitly so that nothing process-wide
+/// has to be installed.
+#[allow(
+    deprecated,
+    reason = "rustls deprecates ring for having no post-quantum key exchange"
+)]
+pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
+pub use account::{Account, AccountBuilder, LETS_ENCRYPT_PRODUCTION_URL, LETS_ENCRYPT_STAGING_URL};
+pub use certificate::Certificate;
+pub use error::{Error, ErrorType, Problem, RevocationReason, SubProblem, TransportError};
+pub use key::PrivateKey;
+pub use order::Order;
+pub use x509::X509Certificate;

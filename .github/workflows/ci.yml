@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+
+  check:
+    name: Check (feature combinations)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: No default features
+        run: cargo check --all-targets --no-default-features
+      - name: All features
+        run: cargo check --all-targets --all-features
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    # A regression in a timeout shows as a test that never finishes.
+    timeout-minutes: 15
+    env:
+      # The acmenet gateway: the address the Pebble container uses to reach the
+      # runner, so the solver tests can be validated by a real server.
+      LEGOXIDE_HOST_IP: 10.30.50.1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The lockfile is what a pull request is tested with. A project that
+      # adds the crate gets the newest versions the manifest allows instead.
+      - name: Update the dependencies
+        if: github.event_name == 'schedule'
+        run: cargo update
+      - name: Start Pebble
+        run: docker compose up -d --wait
+      - run: cargo test --all-features
+      - run: cargo run --example pebble
+      - name: Stop Pebble
+        if: always()
+        run: docker compose down
+
+  doc:
+    name: Docs (${{ matrix.config }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Intra-doc links are feature-gated, so a link that resolves with all
+        # features can still break when its feature is off. Document the
+        # crate without them too.
+        include:
+          - config: all features
+            flags: '--all-features'
+          - config: no default features
+            flags: '--no-default-features'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps ${{ matrix.flags }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets --all-features
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package --locked
+
+  deny:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2

@@ -1,0 +1,39 @@
+name: legoxide
+
+# Both images are built FROM scratch: they contain the server binary and the
+# test fixtures, and no shell, wget or curl. There is therefore no way to run a
+# container healthcheck against the directory, so `docker compose up --wait`
+# only waits for the containers to be running.
+services:
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.10.1
+    command: -config /pebble-config.json -strict -dnsserver 10.30.50.3:8053
+    environment:
+      # Pebble rejects good nonces at random, 5% of them by default, so that clients retry.
+      # instant-acme tries a request three times, which at 5% fails one run of the suite in
+      # about fifty.
+      PEBBLE_WFE_NONCEREJECT: 1
+    ports:
+      - 14000:14000 # HTTPS ACME API
+      - 15000:15000 # HTTPS Management API
+    volumes:
+      - ./pebble/config.json:/pebble-config.json
+    networks:
+      acmenet:
+        ipv4_address: 10.30.50.2
+  challtestsrv:
+    image: ghcr.io/letsencrypt/pebble-challtestsrv:2.10.1
+    command: -defaultIPv6 "" -defaultIPv4 10.30.50.3
+    ports:
+      - 8055:8055 # HTTP Management API
+    networks:
+      acmenet:
+        ipv4_address: 10.30.50.3
+
+networks:
+  acmenet:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 10.30.50.0/24
