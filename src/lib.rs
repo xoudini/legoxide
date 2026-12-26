@@ -64,7 +64,9 @@ pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider
     std::sync::Arc::new(rustls::crypto::ring::default_provider())
 }
 
-pub use account::{Account, AccountBuilder, LETS_ENCRYPT_PRODUCTION_URL, LETS_ENCRYPT_STAGING_URL};
+pub use account::{
+    Account, AccountBuilder, LETS_ENCRYPT_PRODUCTION_URL, LETS_ENCRYPT_STAGING_URL, RenewalInfo,
+};
 pub use certificate::Certificate;
 pub use error::{Error, ErrorType, Problem, RevocationReason, SubProblem, TransportError};
 pub use key::PrivateKey;

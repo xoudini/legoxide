@@ -1,5 +1,6 @@
 use super::{ExternalHttp01Solver, account};
 use legoxide::{Error, ErrorType, PrivateKey, RevocationReason, X509Certificate};
+use std::time::Duration;
 use test_log::test;
 
 macro_rules! check_subjects {
@@ -212,6 +213,26 @@ async fn obtain_with_rsa_and_p384_keys() {
             certificate.private_key().to_der(),
             fixture_key(name).to_der()
         );
+    }
+}
+
+#[test(tokio::test)]
+async fn obtain_a_replacement_twice() {
+    let account = account().await;
+    let order = || account.order(["replace.test"]).solver(ExternalHttp01Solver);
+    let replaced = order().obtain().await.unwrap();
+    let replaced = replaced.x509();
+
+    let info = account.renewal_info(replaced).await.unwrap().unwrap();
+    assert!(replaced.not_before() < info.window.start, "{info:?}");
+    assert!(info.window.end < replaced.not_after(), "{info:?}");
+    // Less the time that instant-acme took.
+    let off = info.retry_after.abs_diff(Duration::from_secs(21600));
+    assert!(off < Duration::from_secs(1), "{info:?}");
+
+    // Pebble refuses the second one until it is asked again without the certificate.
+    for _ in 0..2 {
+        order().replaces(replaced).obtain().await.unwrap();
     }
 }
 

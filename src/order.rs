@@ -6,7 +6,8 @@ use crate::{
 };
 use futures_util::future::join_all;
 use instant_acme::{
-    AuthorizationStatus, ChallengeStatus, Identifier, NewOrder, OrderStatus, RetryPolicy,
+    AuthorizationStatus, CertificateIdentifier, ChallengeStatus, Identifier, NewOrder, OrderStatus,
+    RetryPolicy,
 };
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time};
@@ -27,6 +28,7 @@ pub struct Order<'a> {
     names: Vec<String>,
     solvers: Vec<Arc<dyn Solver>>,
     private_key: Option<PrivateKey>,
+    replaces: Option<CertificateIdentifier<'static>>,
 }
 
 impl fmt::Debug for Order<'_> {
@@ -47,6 +49,7 @@ impl<'a> Order<'a> {
             names,
             solvers: Vec::new(),
             private_key: None,
+            replaces: None,
         }
     }
 
@@ -65,6 +68,15 @@ impl<'a> Order<'a> {
         self
     }
 
+    /// The certificate that the new one replaces, which can exempt the order from the CA's rate
+    /// limits. The order does not depend on it: a CA that does not know the certificate, or had it
+    /// replaced before, is asked again without it.
+    #[must_use]
+    pub fn replaces(mut self, certificate: &X509Certificate) -> Self {
+        self.replaces = certificate.identifier().ok();
+        self
+    }
+
     /// Obtains the certificate: presents a challenge for every name, has the CA validate them,
     /// cleans up, and has the certificate issued.
     ///
@@ -77,9 +89,20 @@ impl<'a> Order<'a> {
             return Err(Error::NoNames);
         }
 
+        let ca = &self.account.inner;
         let identifiers: Vec<_> = self.names.iter().cloned().map(Identifier::Dns).collect();
-        let new_order = NewOrder::new(&identifiers);
-        let order = self.account.inner.new_order(&new_order).await;
+        let new_order = || NewOrder::new(&identifiers);
+        let order = match self.replaces {
+            Some(certificate) => match ca.new_order(&new_order().replaces(certificate)).await {
+                // Also if the CA took the order, but did not repeat the certificate as it should.
+                Err(error) => {
+                    info!(%error, "ordering without the certificate to replace");
+                    ca.new_order(&new_order()).await
+                }
+                order => order,
+            },
+            None => ca.new_order(&new_order()).await,
+        };
         let mut order = order.map_err(http::error)?;
 
         if let Err(error) = validate(&mut order, &self.solvers).await {
@@ -296,7 +319,7 @@ const fn challenge_type(type_: &instant_acme::ChallengeType) -> ChallengeType {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Account, Error, ErrorType, PrivateKey,
+        Account, Error, ErrorType, PrivateKey, X509Certificate,
         error::TransportError,
         solver::{Challenge, ChallengeType, Solver},
     };
@@ -307,7 +330,13 @@ mod tests {
     use instant_acme::{BodyWrapper, BytesResponse, HttpClient, NewAccount};
     use parking_lot::Mutex;
     use serde_json::{Value, json};
-    use std::{error::Error as StdError, fs, io, pin::Pin, sync::Arc, time::Duration};
+    use std::{
+        error::Error as StdError,
+        fs, io,
+        pin::Pin,
+        sync::Arc,
+        time::{Duration, UNIX_EPOCH},
+    };
     use tokio::{sync::Notify, time};
     use x509_parser::prelude::{
         FromDer as _, GeneralName, ParsedExtension, X509CertificationRequest,
@@ -362,6 +391,10 @@ mod tests {
         authorizations: Vec<Authorization>,
         finalized: bool,
         fault: Fault,
+        /// The start and the end of every window, and how long the answer stands.
+        renewal: Option<[&'static str; 3]>,
+        /// Whether an order that replaces a certificate is taken without a word about it.
+        ignores_replaces: bool,
         log: Log,
     }
 
@@ -434,8 +467,21 @@ mod tests {
                         "newNonce": "https://ca.test/nonce",
                         "newAccount": "https://ca.test/account",
                         "newOrder": "https://ca.test/order",
+                        "renewalInfo": self.renewal.map(|_| "https://ca.test/renewal"),
                     });
                     (200, directory.to_string())
+                }
+                ["renewal", _] => {
+                    let [start, end, _] = self.renewal.unwrap();
+                    let info = json!({ "suggestedWindow": { "start": start, "end": end } });
+                    (200, info.to_string())
+                }
+                ["order"] if payload["replaces"].is_string() && !self.ignores_replaces => {
+                    self.log
+                        .lock()
+                        .push(format!("refuse to replace {}", payload["replaces"]));
+                    let problem = r#"{"type":"urn:ietf:params:acme:error:alreadyReplaced"}"#;
+                    (409, problem.to_owned())
                 }
                 ["nonce" | "account"] => (200, "{}".to_owned()),
                 // Created with a payload, and asked for without one.
@@ -526,6 +572,7 @@ mod tests {
                 let payload = serde_json::from_slice(&payload.unwrap()).unwrap_or_default();
 
                 let (status, body) = ca.0.lock().answer(parts.uri.path(), &payload);
+                let [.., retry_after] = ca.0.lock().renewal.unwrap_or_default();
                 if status == 0 {
                     let unreachable = io::Error::from(io::ErrorKind::ConnectionRefused);
                     let unreachable = Error::from(TransportError::new(&unreachable, true));
@@ -536,6 +583,7 @@ mod tests {
                     .header("replay-nonce", "nonce")
                     // The account's and the order's URL, which are the only ones asked for.
                     .header("location", "https://ca.test/order")
+                    .header("retry-after", retry_after)
                     .body(Full::new(Bytes::from(body)));
                 Ok(response.unwrap().into())
             })
@@ -986,6 +1034,69 @@ mod tests {
         let error = order.obtain().await.unwrap_err();
 
         assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+    }
+
+    fn certificate() -> X509Certificate {
+        let chain = fs::read("pebble/data/cert-chain.pem").unwrap();
+        X509Certificate::from_pem_chain(&chain)
+            .unwrap()
+            .swap_remove(0)
+    }
+
+    #[tokio::test]
+    async fn renewal_information_is_the_window_and_when_to_ask_again() {
+        const DAY: Duration = Duration::from_secs(86_400);
+        let (start, end) = ("1970-01-02T00:00:00Z", "1970-01-03T01:00:00+01:00");
+        let renewal_info = async |renewal| {
+            let ca = State {
+                renewal,
+                ..State::default()
+            };
+            account(ca).await.0.renewal_info(&certificate()).await
+        };
+
+        for (wait, retry_after) in [
+            ("0", Duration::from_secs(60)),
+            ("21600", Duration::from_secs(21600)),
+            ("604800", DAY),
+        ] {
+            let info = renewal_info(Some([start, end, wait])).await;
+            let info = info.unwrap().unwrap();
+            assert_eq!(info.window, UNIX_EPOCH + DAY..UNIX_EPOCH + 2 * DAY);
+            assert_eq!(info.explanation_url, None);
+            // Less the time that instant-acme took.
+            let off = info.retry_after.abs_diff(retry_after);
+            assert!(off < Duration::from_secs(1), "{info:?}");
+        }
+
+        assert!(renewal_info(None).await.unwrap().is_none());
+        let backwards = renewal_info(Some([end, start, "21600"])).await.unwrap_err();
+        assert!(matches!(backwards, Error::Protocol(_)), "{backwards:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_does_not_depend_on_the_certificate_it_replaces() {
+        let presented = "present a.test Http01";
+        let refused =
+            r#"refuse to replace "uuz8mgW8B7IDGxt91fr4kALvx8o.dNk1sarlAHWmC70TCDSV8Q4sq6w""#;
+        for (renewal, ignores_replaces, first) in [
+            (None, false, presented),
+            (Some([""; 3]), false, refused),
+            (Some([""; 3]), true, presented),
+        ] {
+            let ca = State {
+                renewal,
+                ignores_replaces,
+                ..state(Fault::None)
+            };
+            let (account, log) = account(ca).await;
+
+            let order = account.order(["a.test"]).replaces(&certificate());
+            let order = order.solver(recorder(Http01, &log));
+            order.obtain().await.unwrap();
+
+            assert_eq!(log.lock()[0], first);
+        }
     }
 
     #[tokio::test]

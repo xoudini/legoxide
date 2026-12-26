@@ -7,7 +7,12 @@ use base64::engine::{Engine, general_purpose::URL_SAFE_NO_PAD as BASE64};
 use instant_acme::{ExternalAccountKey, Key, NewAccount, RevocationRequest};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use secrecy::{ExposeSecret, SecretString};
-use std::{fmt, fs, io, path::Path};
+use std::{
+    fmt, fs, io,
+    ops::Range,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 use tracing::instrument;
 use zeroize::Zeroizing;
 
@@ -197,6 +202,28 @@ impl Account {
         Order::new(self, names.into_iter().map(Into::into).collect())
     }
 
+    /// When the CA wants `certificate` renewed: its ACME renewal information (ARI,
+    /// [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html)). `None` if the CA has none.
+    #[instrument(skip_all, err, fields(certificate = %certificate.digest_sha256()))]
+    pub async fn renewal_info(&self, certificate: &X509Certificate) -> Result<Option<RenewalInfo>> {
+        let (info, retry_after) = match self.inner.renewal_info(&certificate.identifier()?).await {
+            Err(instant_acme::Error::Unsupported(_)) => return Ok(None),
+            answer => answer.map_err(http::error)?,
+        };
+
+        let window = info.suggested_window.start.into()..info.suggested_window.end.into();
+        if window.is_empty() {
+            return Err(Error::Protocol("the renewal window is empty".into()));
+        }
+
+        Ok(Some(RenewalInfo {
+            window,
+            explanation_url: info.explanation_url,
+            // The limits that the RFC suggests.
+            retry_after: retry_after.clamp(Duration::from_secs(60), Duration::from_secs(86_400)),
+        }))
+    }
+
     /// Revokes a certificate that this account obtained, optionally giving the reason.
     #[instrument(
         skip_all,
@@ -216,6 +243,19 @@ impl Account {
 
         self.inner.revoke(&request).await.map_err(http::error)
     }
+}
+
+/// When a CA wants a certificate renewed, from [`Account::renewal_info`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct RenewalInfo {
+    /// Renew at a random time in this window: at once, if that time has passed.
+    pub window: Range<SystemTime>,
+    /// A page that explains the window, if the CA has one.
+    pub explanation_url: Option<String>,
+    /// How long to wait before asking again, because the window can move. Between a minute and a
+    /// day.
+    pub retry_after: Duration,
 }
 
 const fn acme_reason(reason: RevocationReason) -> instant_acme::RevocationReason {

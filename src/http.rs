@@ -193,7 +193,8 @@ impl instant_acme::HttpClient for Client {
                 }
             }
 
-            // The directory is the one thing instant-acme gets with a `GET`.
+            // instant-acme gets the directory and renewal information with a `GET`, and nothing
+            // else. Only the first of them has this.
             if method == Method::GET
                 && let Ok(Directory { new_nonce }) = serde_json::from_slice(response.body())
             {
@@ -204,13 +205,17 @@ impl instant_acme::HttpClient for Client {
             // at once, and a number of seconds too large for a point in time makes it panic. A
             // date is not waited for at all.
             if let Some(after) = response.headers_mut().remove(RETRY_AFTER) {
-                let seconds = after
-                    .to_str()
-                    .ok()
-                    .and_then(|after| after.trim().parse().ok());
-                if let Some(seconds) = seconds {
-                    let seconds = u64::min(seconds, MAX_RETRY_AFTER);
-                    response.headers_mut().insert(RETRY_AFTER, seconds.into());
+                let seconds = after.to_str().ok();
+                let seconds = seconds.and_then(|after| after.trim().parse::<u64>().ok());
+                let after = match (seconds, method == Method::GET) {
+                    (Some(seconds), false) => Some(seconds.min(MAX_RETRY_AFTER).into()),
+                    (None, false) => None,
+                    // Nothing waits for renewal information, which stands for hours.
+                    (Some(seconds), true) => Some(seconds.min(u32::MAX.into()).into()),
+                    (None, true) => Some(after),
+                };
+                if let Some(after) = after {
+                    response.headers_mut().insert(RETRY_AFTER, after);
                 }
             }
 
@@ -583,18 +588,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ca_can_make_a_poll_wait_a_minute_at_most() {
+    async fn a_retry_after_is_a_minute_at_most_for_a_poll() {
+        const DATE: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
+
         let waits = [
-            ("5", Some("5")),
-            ("3600", Some("60")),
-            ("18446744073709551615", Some("60")),
-            ("Wed, 21 Oct 2026 07:28:00 GMT", None),
+            (Method::POST, "5", Some("5")),
+            (Method::POST, "3600", Some("60")),
+            (Method::POST, "18446744073709551615", Some("60")),
+            (Method::POST, DATE, None),
+            // How long renewal information stands, which nothing waits for.
+            (Method::GET, "21600", Some("21600")),
+            (Method::GET, "18446744073709551615", Some("4294967295")),
+            (Method::GET, DATE, Some(DATE)),
         ];
-        let responses = waits.map(|(wait, _)| canned::response(200, &[("retry-after", wait)], ""));
+        let responses = waits
+            .each_ref()
+            .map(|(_, wait, _)| canned::response(200, &[("retry-after", wait)], ""));
         let (url, _) = canned::serve(responses.to_vec()).await;
 
-        for (wait, expected) in waits {
-            let response = acme(Method::POST, &url).await.unwrap();
+        for (method, wait, expected) in waits {
+            let response = acme(method, &url).await.unwrap();
             let handed_on = response.parts.headers.get("retry-after");
             assert_eq!(
                 handed_on.map(|wait| wait.to_str().unwrap()),

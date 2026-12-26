@@ -1,4 +1,6 @@
 use crate::error::{Error, Result};
+use instant_acme::CertificateIdentifier;
+use rustls::pki_types::CertificateDer;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x509_parser::prelude::GeneralName;
 
@@ -107,6 +109,12 @@ impl X509Certificate {
         hex::encode(ring::digest::digest(&ring::digest::SHA256, &self.der))
     }
 
+    /// What [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html#section-4.1) knows it by.
+    pub(crate) fn identifier(&self) -> Result<CertificateIdentifier<'static>> {
+        let der = CertificateDer::from(self.to_der());
+        CertificateIdentifier::try_from(&der).map_err(|reason| Error::Crypto(reason.into()))
+    }
+
     /// Start of validity (`notBefore`).
     #[must_use]
     pub const fn not_before(&self) -> SystemTime {
@@ -211,6 +219,20 @@ mod tests {
             leaf().not_after(),
             UNIX_EPOCH + Duration::from_secs(2_420_470_199)
         );
+    }
+
+    #[test]
+    fn the_identifier_is_the_authority_key_identifier_and_the_serial() {
+        // Worked out with openssl.
+        assert_eq!(
+            leaf().identifier().unwrap().to_string(),
+            "uuz8mgW8B7IDGxt91fr4kALvx8o.dNk1sarlAHWmC70TCDSV8Q4sq6w"
+        );
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let without = rcgen::CertificateParams::default().self_signed(&key);
+        let without = X509Certificate::from_der(without.unwrap().der()).unwrap();
+        assert!(matches!(without.identifier(), Err(Error::Crypto(_))));
     }
 
     #[test]
