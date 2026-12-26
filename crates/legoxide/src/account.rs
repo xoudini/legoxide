@@ -249,6 +249,13 @@ impl Account {
 
         self.inner.revoke(&request).await.map_err(http::error)
     }
+
+    /// Deactivates the account for good: the CA refuses whatever it asks for from then on. The
+    /// certificates it obtained are not revoked.
+    #[instrument(skip_all, err, fields(account = %self.id()))]
+    pub async fn deactivate(self) -> Result<()> {
+        self.inner.deactivate().await.map_err(http::error)
+    }
 }
 
 /// When a CA wants a certificate renewed, from [`Account::renewal_info`].

@@ -12,8 +12,8 @@ profiles, and renewal information (ARI). The protocol is
 
 Pre-1.0: the public API may change in breaking ways between minor versions. Linux and macOS are
 supported. Windows is untested, and key files are not restricted to their owner there. Not
-supported yet: account key rollover and deactivation, alternate chains, IP identifiers, and
-revocation with the certificate's key.
+supported yet: account key rollover, alternate chains, IP identifiers, and revocation with the
+certificate's key.
 
 ## Install
 

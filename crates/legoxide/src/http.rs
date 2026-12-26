@@ -132,7 +132,7 @@ impl Client {
 
 /// A request of instant-acme's, with what instant-acme leaves out: the timeout and the rest of
 /// [`Client::send`], `https` only, a refused connection tried again, and an error that it would
-/// misread reported as it came.
+/// misread or ignore reported as it came.
 impl instant_acme::HttpClient for Client {
     fn request(
         &self,
@@ -174,13 +174,17 @@ impl instant_acme::HttpClient for Client {
             if !status.is_success() {
                 let problem = serde_json::from_slice::<instant_acme::Problem>(response.body());
                 let refused = status.is_client_error() || status.is_server_error();
-                match problem.ok().filter(|problem| problem.r#type.is_some()) {
-                    // instant-acme reads the problem of a signed request itself, which is how
-                    // it comes to retry a bad nonce. It takes any other status for success, and
-                    // any other body for what it asked for.
-                    Some(_) if method == Method::POST && refused => {}
-                    Some(problem) if method != Method::POST => return Err(problem.into()),
-                    _ => {
+                let bad_nonce = Some(ErrorType::BadNonce.code());
+                match problem
+                    .ok()
+                    .filter(|problem| refused && problem.r#type.is_some())
+                {
+                    // instant-acme signs the request again, with the nonce that comes with this.
+                    Some(problem) if problem.r#type.as_deref() == bad_nonce => {}
+                    // It does not look at the answer to every request.
+                    Some(problem) => return Err(problem.into()),
+                    // It takes a redirect for success, and any other body for what it asked for.
+                    None => {
                         let mut body = String::from_utf8_lossy(response.body()).into_owned();
                         let mut end = body.len().min(MAX_ERROR_BODY_BYTES);
                         while !body.is_char_boundary(end) {
@@ -557,21 +561,24 @@ mod tests {
         );
     }
 
+    /// It tries again after a bad nonce, but does not look at every other answer.
     #[tokio::test]
-    async fn a_problem_reaches_instant_acme_only_in_answer_to_a_signed_request() {
-        let problem = r#"{"type":"urn:ietf:params:acme:error:malformed","detail":"no"}"#;
-        let (url, _) = canned::serve(vec![canned::response(400, &[], problem); 2]).await;
+    async fn of_all_problems_only_a_bad_nonce_reaches_instant_acme() {
+        let refusal = |type_| {
+            let problem = format!(r#"{{"type":"urn:ietf:params:acme:error:{type_}"}}"#);
+            canned::response(400, &[], &problem)
+        };
+        let responses = vec![refusal("malformed"), refusal("badNonce")];
+        let (url, _) = canned::serve(responses).await;
 
-        let unsigned = acme(Method::GET, &url).await.map(|response| response.parts);
-        let signed = acme(Method::POST, &url)
-            .await
-            .map(|response| response.parts);
+        let malformed = acme(Method::POST, &url).await.map(|answer| answer.parts);
+        let bad_nonce = acme(Method::POST, &url).await.map(|answer| answer.parts);
 
         assert!(
-            matches!(unsigned, Err(Error::Server(ref e)) if e.type_ == ErrorType::Malformed),
-            "{unsigned:?}"
+            matches!(malformed, Err(Error::Server(ref e)) if e.type_ == ErrorType::Malformed),
+            "{malformed:?}"
         );
-        assert_eq!(signed.unwrap().status, 400);
+        assert_eq!(bad_nonce.unwrap().status, 400);
     }
 
     #[tokio::test]

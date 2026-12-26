@@ -88,6 +88,20 @@ async fn create_with_non_existent_external_account() {
     assert!(error.subproblems.is_empty());
 }
 
+/// Whatever a deactivated account asks for is refused, and to be deactivated is no exception.
+#[test(tokio::test)]
+async fn deactivate_once() {
+    let account = builder().create().await.unwrap();
+    let same = builder().load(key_of(&account)).await.unwrap();
+
+    account.deactivate().await.unwrap();
+
+    let Error::Server(error) = same.deactivate().await.unwrap_err() else {
+        panic!("must be server error")
+    };
+    assert_eq!(error.type_, ErrorType::Unauthorized);
+}
+
 #[test(tokio::test)]
 async fn load_or_create_keeps_one_account_in_a_key_file() {
     let path = key_file("one-account");
