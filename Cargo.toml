@@ -1,7 +1,7 @@
 [package]
 name = "legoxide"
 description = "Async ACME (RFC 8555) client with DNS-01, HTTP-01 and TLS-ALPN-01 solvers"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
