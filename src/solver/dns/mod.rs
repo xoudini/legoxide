@@ -9,8 +9,8 @@ use hickory_resolver::{
     config::{NameServerConfig, ResolverConfig},
     net::{NetError, runtime::TokioRuntimeProvider},
     proto::rr::{
-        Name, RecordData,
-        rdata::{NS, TXT},
+        Name, Record, RecordData, RecordType,
+        rdata::{CNAME, NS, TXT},
     },
 };
 use parking_lot::Mutex;
@@ -18,6 +18,7 @@ use std::{
     collections::HashMap,
     error::Error,
     fmt::{Display, Formatter},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
@@ -72,7 +73,7 @@ pub use digitalocean::{DigitalOcean, DigitalOceanError};
 #[async_trait::async_trait]
 pub trait DnsProvider: Send + Sync {
     /// The provider's ID for the zone named `name`, or `None` if the account has no such zone.
-    /// Called for each parent of the challenge name, most specific first.
+    /// Called for the record's name and each of its parents, most specific first.
     async fn zone_id(&self, name: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>>;
 
     /// Creates a TXT record holding `value` at `fqdn`, and returns a handle for deleting it:
@@ -153,19 +154,34 @@ impl Zone {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Dns01Error {
-    /// None of the parent names of the challenge record is a zone at the provider.
+    /// Neither the record's name nor a parent of it is a zone at the provider.
     UnknownZone(String),
-    /// The name to prove control of is not a domain name.
+    /// A name that the CA or a CNAME gave is not a domain name.
     InvalidDomain(String),
+    /// DNS did not say where the record belongs.
+    Resolve {
+        /// The name that was asked about.
+        name: String,
+        /// What went wrong.
+        error: Box<dyn Error + Send + Sync>,
+    },
 }
 
-impl Error for Dns01Error {}
+impl Error for Dns01Error {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Resolve { error, .. } => Some(error.as_ref()),
+            Self::UnknownZone(_) | Self::InvalidDomain(_) => None,
+        }
+    }
+}
 
 impl Display for Dns01Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownZone(fqdn) => write!(f, "no zone at the provider contains {fqdn:?}"),
             Self::InvalidDomain(domain) => write!(f, "{domain:?} is not a domain name"),
+            Self::Resolve { name, .. } => write!(f, "could not look up {name:?}"),
         }
     }
 }
@@ -173,12 +189,18 @@ impl Display for Dns01Error {
 /// Answers DNS-01 challenges through a [`DnsProvider`], and waits until every authoritative
 /// nameserver of the zone serves the record. Clones share their challenges.
 ///
+/// Where `_acme-challenge.<domain>` is a CNAME, the record is made where that points, so the
+/// provider needs no access to the domain's own zone. The CNAME of a wildcard is not followed: the
+/// record takes its place.
+///
 /// To choose the provider at run time, box the solver: a `Box<dyn Solver>` is a [`Solver`] too.
 #[derive(Clone, Debug)]
 pub struct Dns01Solver<P> {
     provider: P,
     // The zone and the record of each token.
     records: Arc<Mutex<HashMap<String, (Zone, String)>>>,
+    // None are the system's.
+    resolvers: Vec<SocketAddr>,
     propagation_timeout: Duration,
     propagation_interval: Duration,
 }
@@ -190,8 +212,20 @@ impl<P: DnsProvider> Dns01Solver<P> {
             propagation_interval: provider.interval(),
             provider,
             records: Arc::default(),
+            resolvers: Vec::new(),
             propagation_timeout: Duration::from_secs(120),
         }
+    }
+
+    /// The recursive resolvers to ask for CNAMEs and nameservers, in place of the system's.
+    ///
+    /// They are asked about the challenge's name before the record is there, and can remember that
+    /// nothing was. A CA that uses the same resolver is then told so too, and refuses the
+    /// challenge: name one here that it does not use.
+    #[must_use]
+    pub fn resolvers(mut self, addresses: impl IntoIterator<Item = SocketAddr>) -> Self {
+        self.resolvers = addresses.into_iter().collect();
+        self
     }
 
     /// How long to wait for the challenge record to reach every authoritative nameserver of
@@ -209,7 +243,48 @@ impl<P: DnsProvider> Dns01Solver<P> {
         self
     }
 
-    /// The zone holding `fqdn`, found by asking the provider about each of its parent names.
+    /// The name at which the CA reads the record for `domain`: the challenge's own, or the one
+    /// that the CNAMEs from there lead to.
+    async fn record_name(&self, domain: &str) -> Result<String, Dns01Error> {
+        let mut name = format!("_acme-challenge.{domain}");
+
+        for _ in 0..=10 {
+            // The name comes from the CA or from DNS, and goes into DNS queries and API paths.
+            let in_a_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+            if !name.bytes().all(in_a_name) {
+                return Err(Dns01Error::InvalidDomain(name));
+            }
+
+            let Some(target) = self.cname(&name).await? else {
+                return Ok(name);
+            };
+
+            // A wildcard answers for names that do not exist, and the record makes this one exist.
+            let (_, parent) = name.split_once('.').unwrap_or_default();
+            if self.cname(&format!("*.{parent}")).await?.as_ref() == Some(&target) {
+                return Ok(name);
+            }
+
+            name = target;
+        }
+
+        Err(Dns01Error::Resolve {
+            name,
+            error: "more than ten CNAMEs lead to it".into(),
+        })
+    }
+
+    /// Where the CNAME at `name` points, if there is one.
+    async fn cname(&self, name: &str) -> Result<Option<String>, Dns01Error> {
+        let records = records(&self.resolvers, name, RecordType::CNAME).await?;
+
+        Ok(records.iter().find_map(|record| {
+            let CNAME(target) = CNAME::try_borrow(&record.data)?;
+            Some(target.to_ascii().trim_end_matches('.').to_ascii_lowercase())
+        }))
+    }
+
+    /// The zone holding `fqdn`, found by asking the provider about it and each of its parents.
     async fn zone_for(&self, fqdn: &str) -> Result<Zone, Box<dyn Error + Send + Sync>> {
         let mut first_error = None;
         for name in zone_candidates(fqdn) {
@@ -235,15 +310,8 @@ impl<P: DnsProvider> Solver for Dns01Solver<P> {
 
     #[instrument(skip_all, err, fields(domain = %challenge.domain(), token = %challenge.token()))]
     async fn present(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let (domain, value) = (challenge.domain(), challenge.dns_value());
-
-        // The name comes from the server and goes into API paths and DNS queries.
-        let in_a_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
-        if !domain.bytes().all(in_a_name) {
-            return Err(Dns01Error::InvalidDomain(domain.to_owned()).into());
-        }
-
-        let fqdn = format!("_acme-challenge.{domain}");
+        let value = challenge.dns_value();
+        let fqdn = self.record_name(challenge.domain()).await?;
         let zone = self.zone_for(&fqdn).await?;
         let record = self.provider.create_record(&zone, &fqdn, &value).await?;
 
@@ -252,14 +320,16 @@ impl<P: DnsProvider> Solver for Dns01Solver<P> {
             .lock()
             .insert(challenge.token().to_owned(), (zone.clone(), record));
 
-        wait_for_propagation(
-            &zone.name,
-            &fqdn,
-            &value,
-            self.propagation_timeout,
-            self.propagation_interval,
-        )
-        .await?;
+        if !self.propagation_timeout.is_zero() {
+            poll(
+                || authorities(&self.resolvers, &zone.name),
+                &fqdn,
+                &value,
+                self.propagation_timeout,
+                self.propagation_interval,
+            )
+            .await?;
+        }
 
         Ok(())
     }
@@ -339,16 +409,12 @@ async fn requests(server: tokio::task::JoinHandle<Vec<String>>) -> Vec<String> {
     received.unwrap().into_iter().map(summary).collect()
 }
 
-/// Candidate zone names for `fqdn`, most specific first, stopping before the TLD.
-///
-/// `"_acme-challenge.www.example.com."` yields `["www.example.com", "example.com"]`.
+/// Candidate zone names for `fqdn`: itself and its parents, stopping before the TLD.
 fn zone_candidates(fqdn: &str) -> impl Iterator<Item = &str> {
-    let fqdn = fqdn.trim_end_matches('.');
-
-    // The first label is `_acme-challenge`, so start one level below it and stop at the TLD.
-    std::iter::successors(fqdn.split_once('.'), |(_, parent)| parent.split_once('.'))
-        .map(|(_, parent)| parent)
-        .filter(|candidate| candidate.contains('.'))
+    std::iter::successors(Some(fqdn.trim_end_matches('.')), |name| {
+        Some(name.split_once('.')?.1)
+    })
+    .filter(|candidate| candidate.contains('.'))
 }
 
 /// Why the propagation wait of [`Dns01Solver`] failed.
@@ -382,24 +448,48 @@ impl Display for PropagationError {
     }
 }
 
-/// Waits until every authoritative nameserver of `zone` serves `expected` as a TXT record at
-/// `fqdn`, so that the CA is not asked to validate a record that has not landed yet. A `timeout`
-/// of zero skips the check.
-async fn wait_for_propagation(
-    zone: &str,
-    fqdn: &str,
-    expected: &str,
-    timeout: Duration,
-    interval: Duration,
-) -> Result<(), PropagationError> {
-    if timeout.is_zero() {
-        return Ok(());
-    }
+type Nameservers = Vec<(Name, Vec<NameServerConfig>)>;
 
-    poll(|| authorities(zone), fqdn, expected, timeout, interval).await
+fn name_server(address: SocketAddr) -> NameServerConfig {
+    let mut server = NameServerConfig::udp_and_tcp(address.ip());
+    for connection in &mut server.connections {
+        connection.port = address.port();
+    }
+    server
 }
 
-type Nameservers = Vec<(Name, Vec<NameServerConfig>)>;
+/// A resolver that asks `addresses`, or the system's if there are none.
+fn resolver(addresses: &[SocketAddr]) -> Result<TokioResolver, NetError> {
+    if addresses.is_empty() {
+        return TokioResolver::builder_tokio()?.build();
+    }
+
+    let servers = addresses.iter().copied().map(name_server).collect();
+    let config = ResolverConfig::from_parts(None, vec![], servers);
+    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default()).build()
+}
+
+/// The records of one type at `name`. That there are none is not an error.
+async fn records(
+    resolvers: &[SocketAddr],
+    name: &str,
+    record_type: RecordType,
+) -> Result<Vec<Record>, Dns01Error> {
+    let lookup = async {
+        resolver(resolvers)?
+            .lookup(absolute(name), record_type)
+            .await
+    };
+
+    match lookup.await {
+        Ok(lookup) => Ok(lookup.answers().to_vec()),
+        Err(error) if error.is_no_records_found() => Ok(Vec::new()),
+        Err(error) => Err(Dns01Error::Resolve {
+            name: name.to_owned(),
+            error: error.to_string().into(),
+        }),
+    }
+}
 
 /// Keeps the resolver's error as text, so that its type is not exposed.
 #[expect(clippy::needless_pass_by_value, reason = "an argument of `map_err`")]
@@ -407,13 +497,16 @@ fn unresolved(error: NetError) -> PropagationError {
     PropagationError::Resolve(error.to_string().into())
 }
 
-/// The zone's authoritative nameservers and their addresses, from the system resolver.
-async fn authorities(zone: &str) -> Result<Nameservers, PropagationError> {
-    let system = TokioResolver::builder_tokio()
-        .map_err(unresolved)?
-        .build()
+/// The zone's authoritative nameservers and their addresses.
+async fn authorities(
+    resolvers: &[SocketAddr],
+    zone: &str,
+) -> Result<Nameservers, PropagationError> {
+    let resolver = resolver(resolvers).map_err(unresolved)?;
+    let nameservers = resolver
+        .ns_lookup(absolute(zone))
+        .await
         .map_err(unresolved)?;
-    let nameservers = system.ns_lookup(absolute(zone)).await.map_err(unresolved)?;
 
     let mut authorities = Vec::new();
     for record in nameservers.answers() {
@@ -422,7 +515,7 @@ async fn authorities(zone: &str) -> Result<Nameservers, PropagationError> {
         };
 
         // The CA may ask a nameserver this machine cannot find, so it cannot be skipped.
-        let addresses = system
+        let addresses = resolver
             .lookup_ip(nameserver.clone())
             .await
             .map_err(unresolved)?;
@@ -537,16 +630,21 @@ fn txt_matches<'a>(records: impl IntoIterator<Item = &'a TXT>, expected: &str) -
 }
 
 #[cfg(test)]
+#[path = "../../../tests/common/dns.rs"]
+mod dns_server;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        Dns01Error, Dns01Solver, DnsProvider, Nameservers, PropagationError, Zone, poll,
-        txt_matches, wait_for_propagation, zone_candidates,
+        Dns01Error, Dns01Solver, DnsProvider, Nameservers, PropagationError, Zone,
+        dns_server::{cnames, serve},
+        name_server, poll, txt_matches, zone_candidates,
     };
     use crate::solver::{Challenge, Solver};
     use hickory_resolver::{
         config::NameServerConfig,
         proto::{
-            op::Message,
+            op::ResponseCode,
             rr::{Name, RData, Record, rdata::TXT},
         },
     };
@@ -557,7 +655,7 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
-    use tokio::{net::UdpSocket, time};
+    use tokio::time;
 
     /// The TXT value of [`challenge`].
     const VALUE: &str = "hbBEMhGF92AesrFUNPnnzcVQvFzJ-pqyfJrhRpGkT_8";
@@ -613,7 +711,8 @@ mod tests {
         }
     }
 
-    fn solver(
+    /// A solver in whose DNS there is nothing.
+    async fn solver(
         zones: &'static [&'static str],
         failing: &'static [&'static str],
     ) -> Dns01Solver<Memory> {
@@ -622,12 +721,14 @@ mod tests {
             failing,
             log: Mutex::default(),
         };
-        Dns01Solver::new(provider).propagation_timeout(Duration::ZERO)
+        Dns01Solver::new(provider)
+            .propagation_timeout(Duration::ZERO)
+            .resolvers([cnames(|_| None).await])
     }
 
     #[tokio::test]
     async fn present_then_cleanup_deletes_the_created_record() {
-        let solver = solver(&["example.com"], &[]);
+        let solver = solver(&["example.com"], &[]).await;
 
         solver.present(&challenge("www.example.com")).await.unwrap();
         solver.cleanup(&challenge("www.example.com")).await.unwrap();
@@ -635,6 +736,7 @@ mod tests {
         assert_eq!(
             *solver.provider.log.lock(),
             [
+                "zone _acme-challenge.www.example.com",
                 "zone www.example.com",
                 "zone example.com",
                 &format!(
@@ -646,30 +748,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_record_that_does_not_propagate_is_still_cleaned_up() {
-        // `.invalid` never resolves (RFC 6761), so the record cannot be seen to propagate.
-        let solver =
-            solver(&["example.invalid"], &[]).propagation_timeout(Duration::from_millis(1));
+    async fn the_record_is_made_where_a_cname_points() {
+        let resolver = cnames(|name| match name {
+            "_acme-challenge.www.example.com." => Some("www.challenges.test.".into()),
+            "www.challenges.test." => Some("WWW.Example.NET.".into()),
+            _ => None,
+        });
+        let solver = solver(&["example.com", "www.example.net"], &[]).await;
+        let solver = solver.resolvers([resolver.await]);
 
-        let presented = solver.present(&challenge("example.invalid")).await;
-        solver.cleanup(&challenge("example.invalid")).await.unwrap();
+        solver.present(&challenge("www.example.com")).await.unwrap();
+
+        assert_eq!(
+            *solver.provider.log.lock(),
+            [
+                "zone www.example.net",
+                &format!("create www.example.net {VALUE} in www.example.net WWW.EXAMPLE.NET"),
+            ]
+        );
+    }
+
+    /// The record makes the challenge's name exist, and a wildcard gives way to that.
+    #[tokio::test]
+    async fn the_cname_of_a_wildcard_is_not_followed() {
+        let resolver = cnames(|name| {
+            let wildcard = name.ends_with(".example.com.");
+            wildcard.then(|| "lb.example.net.".into())
+        });
+        let solver = solver(&["example.com"], &[]).await;
+        let solver = solver.resolvers([resolver.await]);
+
+        solver.present(&challenge("example.com")).await.unwrap();
+
+        let log = solver.provider.log.lock();
+        let created = log.last().unwrap();
+        assert!(
+            created.starts_with("create _acme-challenge.example.com "),
+            "{created}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ten_cnames_are_followed_and_no_more() {
+        // Each number leads to the one below it.
+        let resolver = cnames(|name| {
+            let name = name.trim_start_matches("_acme-challenge.");
+            let number: u8 = name.split('.').next()?.parse().ok()?;
+            Some(format!("{}.example.com.", number.checked_sub(1)?))
+        });
+        let solver = solver(&["example.com"], &[]).await;
+        let solver = solver.resolvers([resolver.await]);
+
+        solver.present(&challenge("10.example.com")).await.unwrap();
+        let error = solver
+            .present(&challenge("11.example.com"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error.downcast_ref(), Some(Dns01Error::Resolve { .. })),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_is_not_the_absence_of_a_cname() {
+        let resolver = serve(|_| Err(ResponseCode::ServFail)).await;
+        let solver = solver(&["example.com"], &[]).await.resolvers([resolver]);
+
+        let error = solver.present(&challenge("example.com")).await.unwrap_err();
+
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(Dns01Error::Resolve { name, .. }) if name == "_acme-challenge.example.com"
+            ),
+            "{error}"
+        );
+        assert_eq!(*solver.provider.log.lock(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_record_that_does_not_propagate_is_still_cleaned_up() {
+        // The zone has no nameservers in DNS, so the record cannot be seen to propagate.
+        let solver = solver(&["example.com"], &[])
+            .await
+            .propagation_timeout(Duration::from_millis(1));
+
+        let presented = solver.present(&challenge("example.com")).await;
+        solver.cleanup(&challenge("example.com")).await.unwrap();
 
         assert!(presented.is_err());
-        assert!(solver.provider.log.lock()[2].starts_with("delete "));
+        assert!(solver.provider.log.lock()[3].starts_with("delete "));
     }
 
     #[tokio::test]
     async fn the_zone_walk_continues_past_a_failing_candidate() {
-        let solver = solver(&["example.com"], &["www.example.com"]);
+        let solver = solver(&["example.com"], &["www.example.com"]).await;
 
         solver.present(&challenge("www.example.com")).await.unwrap();
 
-        assert!(solver.provider.log.lock()[2].starts_with("create "));
+        assert!(solver.provider.log.lock()[3].starts_with("create "));
     }
 
     #[tokio::test]
     async fn a_more_specific_zone_wins_after_its_parent_was_used() {
-        let solver = solver(&["example.com", "sub.example.com"], &[]);
+        let solver = solver(&["example.com", "sub.example.com"], &[]).await;
 
         for (domain, token) in [("example.com", "parent"), ("host.sub.example.com", "child")] {
             let challenge = Challenge::new(domain, token, "key-authorization");
@@ -686,7 +870,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_walk_that_finds_no_zone_reports_the_lookup_that_failed() {
-        let solver = solver(&[], &["example.com"]);
+        let solver = solver(&[], &["example.com"]).await;
 
         let error = solver
             .present(&challenge("www.example.com"))
@@ -698,7 +882,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_zone_at_the_provider_is_an_unknown_zone() {
-        let solver = solver(&[], &[]);
+        let solver = solver(&[], &[]).await;
 
         let error = solver
             .present(&challenge("www.example.com"))
@@ -716,7 +900,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_is_not_a_domain_is_refused_before_any_request() {
-        let solver = solver(&[], &[]);
+        let solver = solver(&[], &[]).await;
 
         let error = solver
             .present(&challenge("x/../../account"))
@@ -729,14 +913,14 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            r#""x/../../account" is not a domain name"#
+            r#""_acme-challenge.x/../../account" is not a domain name"#
         );
         assert_eq!(*solver.provider.log.lock(), [""; 0]);
     }
 
     #[tokio::test]
     async fn cleanup_of_an_unknown_token_asks_nothing() {
-        let solver = solver(&[], &[]);
+        let solver = solver(&[], &[]).await;
 
         solver.cleanup(&challenge("example.com")).await.unwrap();
 
@@ -781,65 +965,29 @@ mod tests {
     }
 
     #[test]
-    fn zone_candidates_strips_the_trailing_dot() {
+    fn zone_candidates_are_the_name_and_its_parents_without_the_tld() {
         assert_eq!(
-            zone_candidates("_acme-challenge.www.example.com.").collect::<Vec<_>>(),
-            ["www.example.com", "example.com"]
+            zone_candidates("_acme-challenge.example.com.").collect::<Vec<_>>(),
+            ["_acme-challenge.example.com", "example.com"]
         );
-    }
-
-    #[test]
-    fn zone_candidates_skips_the_challenge_label() {
-        assert_eq!(
-            zone_candidates("_acme-challenge.example.com").collect::<Vec<_>>(),
-            ["example.com"]
-        );
-    }
-
-    #[test]
-    fn zone_candidates_stops_before_the_tld() {
-        assert_eq!(
-            zone_candidates("_acme-challenge.com").collect::<Vec<_>>(),
-            [""; 0]
-        );
-    }
-
-    #[test]
-    fn zone_candidates_of_a_single_label_is_empty() {
         assert_eq!(zone_candidates("localhost").collect::<Vec<_>>(), [""; 0]);
     }
 
-    /// A nameserver on localhost that answers every query with a TXT record holding `value`,
-    /// unless the query asks it to recurse.
+    /// A nameserver that answers every query with a TXT record holding `value`, unless the query
+    /// asks it to recurse.
     async fn nameserver(value: &'static str) -> (Name, Vec<NameServerConfig>) {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = socket.local_addr().unwrap();
-        let mut config = NameServerConfig::udp(address.ip());
-        config.connections[0].port = address.port();
-
-        tokio::spawn(async move {
-            let mut buffer = [0; 512];
-            while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
-                let query = Message::from_vec(&buffer[..length]).unwrap();
-                let mut response = Message::response(query.metadata.id, query.metadata.op_code);
-                let value = if query.metadata.recursion_desired {
-                    "recursion desired"
-                } else {
-                    value
-                };
-                for question in query.queries {
-                    let txt = RData::TXT(TXT::try_from(value.to_owned()).unwrap());
-                    response.add_answer(Record::from_rdata(question.name().clone(), 0, txt));
-                    response.add_query(question);
-                }
-                socket
-                    .send_to(&response.to_vec().unwrap(), peer)
-                    .await
-                    .unwrap();
-            }
+        let address = serve(move |query| {
+            let value = if query.metadata.recursion_desired {
+                "recursion desired"
+            } else {
+                value
+            };
+            let name = query.queries[0].name().clone();
+            let txt = RData::TXT(TXT::try_from(value.to_owned()).unwrap());
+            Ok(vec![Record::from_rdata(name, 0, txt)])
         });
 
-        (Name::root(), vec![config])
+        (Name::root(), vec![name_server(address.await)])
     }
 
     #[tokio::test]
@@ -981,21 +1129,6 @@ mod tests {
             "{result:?}"
         );
         assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
-    }
-
-    #[tokio::test]
-    async fn a_zero_timeout_returns_without_querying() {
-        // `.invalid` never resolves (RFC 6761), so any lookup would fail.
-        let result = wait_for_propagation(
-            "invalid",
-            "_acme-challenge.invalid",
-            "digest",
-            Duration::ZERO,
-            Duration::ZERO,
-        )
-        .await;
-
-        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

@@ -122,7 +122,7 @@ async fn obtain_wildcard() {
 
     let certificate = account
         .order(["*.wildcard.com"])
-        .solver(super::dns01::solver())
+        .solver(super::dns01::solver().await)
         .obtain()
         .await
         .unwrap();
@@ -143,12 +143,36 @@ async fn obtain_a_name_with_its_wildcard() {
 
     let certificate = account
         .order(["both.test", "*.both.test"])
-        .solver(super::dns01::solver())
+        .solver(super::dns01::solver().await)
         .obtain()
         .await
         .unwrap();
 
     check_subjects!(certificate.x509() => "both.test", "*.both.test");
+}
+
+/// Pebble reads the record where the CNAME points, and nowhere else.
+#[cfg(feature = "dns-01")]
+#[test(tokio::test)]
+async fn obtain_with_a_cname_into_another_zone() {
+    let (name, target) = (
+        "_acme-challenge.delegated.test.",
+        "delegated.challenges.test.",
+    );
+    let url = format!("{}/set-cname", *super::CHALLTESTSRV_URL);
+    let cname = serde_json::json!({ "host": name, "target": target });
+    super::request(&url, cname).await.unwrap();
+    let resolver = super::common::dns::cnames(move |asked| (asked == name).then(|| target.into()));
+
+    let certificate = account()
+        .await
+        .order(["delegated.test"])
+        .solver(super::dns01::solver().await.resolvers([resolver.await]))
+        .obtain()
+        .await
+        .unwrap();
+
+    check_subjects!(certificate.x509() => "delegated.test");
 }
 
 #[test(tokio::test)]

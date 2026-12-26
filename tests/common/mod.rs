@@ -3,6 +3,9 @@
 use legoxide::{Account, AccountBuilder, X509Certificate};
 use std::sync::LazyLock;
 
+#[cfg(feature = "dns-01")]
+pub mod dns;
+
 /// The pebble test server URL.
 pub static PEBBLE_URL: LazyLock<String> = LazyLock::new(|| {
     std::env::var("PEBBLE_URL").unwrap_or_else(|_| "https://localhost:14000/dir".to_string())
