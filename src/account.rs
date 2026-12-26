@@ -202,6 +202,12 @@ impl Account {
         Order::new(self, names.into_iter().map(Into::into).collect())
     }
 
+    /// The profiles that the CA offers, each with its description.
+    pub fn profiles(&self) -> impl Iterator<Item = (&str, &str)> {
+        let profiles = self.inner.profiles();
+        profiles.map(|profile| (profile.name, profile.description))
+    }
+
     /// When the CA wants `certificate` renewed: its ACME renewal information (ARI,
     /// [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html)). `None` if the CA has none.
     #[instrument(skip_all, err, fields(certificate = %certificate.digest_sha256()))]

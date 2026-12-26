@@ -28,6 +28,7 @@ pub struct Order<'a> {
     names: Vec<String>,
     solvers: Vec<Arc<dyn Solver>>,
     private_key: Option<PrivateKey>,
+    profile: Option<String>,
     replaces: Option<CertificateIdentifier<'static>>,
 }
 
@@ -49,6 +50,7 @@ impl<'a> Order<'a> {
             names,
             solvers: Vec::new(),
             private_key: None,
+            profile: None,
             replaces: None,
         }
     }
@@ -65,6 +67,14 @@ impl<'a> Order<'a> {
     #[must_use]
     pub fn private_key(mut self, key: PrivateKey) -> Self {
         self.private_key = Some(key);
+        self
+    }
+
+    /// The profile to issue under, one of [`Account::profiles`]. Without it the CA chooses, and so
+    /// does a CA that has no profiles.
+    #[must_use]
+    pub fn profile(mut self, name: impl Into<String>) -> Self {
+        self.profile = Some(name.into());
         self
     }
 
@@ -91,7 +101,10 @@ impl<'a> Order<'a> {
 
         let ca = &self.account.inner;
         let identifiers: Vec<_> = self.names.iter().cloned().map(Identifier::Dns).collect();
-        let new_order = || NewOrder::new(&identifiers);
+        let new_order = || match &self.profile {
+            Some(profile) => NewOrder::new(&identifiers).profile(profile),
+            None => NewOrder::new(&identifiers),
+        };
         let order = match self.replaces {
             Some(certificate) => match ca.new_order(&new_order().replaces(certificate)).await {
                 // Also if the CA took the order, but did not repeat the certificate as it should.

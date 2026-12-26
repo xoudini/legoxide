@@ -217,6 +217,29 @@ async fn obtain_with_rsa_and_p384_keys() {
 }
 
 #[test(tokio::test)]
+async fn obtain_under_a_profile() {
+    let account = account().await;
+    let order = |profile| {
+        let order = account.order(["profile.test"]).profile(profile);
+        order.solver(ExternalHttp01Solver).obtain()
+    };
+
+    let default = ("default", "The profile you know and love");
+    assert!(account.profiles().any(|profile| profile == default));
+
+    for (profile, days) in [("default", 90), ("shortlived", 6)] {
+        let certificate = order(profile).await.unwrap();
+        let leaf = certificate.x509();
+        let validity = leaf.not_after().duration_since(leaf.not_before()).unwrap();
+        assert_eq!(validity.as_secs().div_ceil(86_400), days, "{profile}");
+    }
+
+    let error = order("unknown").await.unwrap_err();
+    let invalid = "urn:ietf:params:acme:error:invalidProfile".to_owned();
+    assert_server_error(&error, &ErrorType::Other(invalid));
+}
+
+#[test(tokio::test)]
 async fn obtain_a_replacement_twice() {
     let account = account().await;
     let order = || account.order(["replace.test"]).solver(ExternalHttp01Solver);

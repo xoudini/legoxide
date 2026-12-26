@@ -3,7 +3,7 @@
 An async ACME v2 ([RFC 8555](https://www.rfc-editor.org/rfc/rfc8555.html)) client for issuing
 and revoking certificates: a DNS-01 solver with CNAME delegation for Cloudflare, DigitalOcean or a
 DNS provider of your own, HTTP-01 and TLS-ALPN-01 solvers, a trait for a solver of your own,
-external account bindings, and renewal information (ARI). The protocol is
+external account bindings, certificate profiles, and renewal information (ARI). The protocol is
 [instant-acme](https://github.com/djc/instant-acme)'s. Crypto and TLS run on
 [ring](https://github.com/briansmith/ring) and rustls, with the system's trust store: no OpenSSL.
 
@@ -11,8 +11,8 @@ external account bindings, and renewal information (ARI). The protocol is
 
 Pre-1.0: the public API may change in breaking ways between minor versions. Linux and macOS are
 supported. Windows is untested, and key files are not restricted to their owner there. Not
-supported yet: profiles, account key rollover and deactivation, alternate chains, IP identifiers,
-and revocation with the certificate's key.
+supported yet: account key rollover and deactivation, alternate chains, IP identifiers, and
+revocation with the certificate's key.
 
 ## Install
 
