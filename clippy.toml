@@ -9,4 +9,4 @@ disallowed-types = [
     { path = "std::sync::RwLock", reason = "poisons and cannot be held across await; use parking_lot::RwLock" },
 ]
 
-doc-valid-idents = ["..", "ACMEv2", "DigitalOcean"]
+doc-valid-idents = ["..", "ACMEv2", "DigitalOcean", "DuckDNS"]

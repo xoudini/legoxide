@@ -10,14 +10,36 @@
 //!
 //! # Example
 //!
-#![cfg_attr(
-    feature = "dns-01",
-    doc = concat!("```no_run\n", include_str!("../examples/dns-01.rs"), "```")
-)]
-#![cfg_attr(
-    not(feature = "dns-01"),
-    doc = concat!("```no_run\n", include_str!("../examples/http-01.rs"), "```")
-)]
+//! With the `dns-01` feature, which is on by default, and a DNS provider from
+//! [`legoxide-dns-update`](https://docs.rs/legoxide-dns-update) or of your own:
+//!
+//! ```no_run
+//! # #[cfg(feature = "dns-01")]
+//! # mod example {
+//! use legoxide::{
+//!     Account, LETS_ENCRYPT_STAGING_URL,
+//!     solver::dns::{Dns01Solver, DnsProvider},
+//! };
+//!
+//! async fn obtain(dns: impl DnsProvider + 'static) -> Result<(), Box<dyn std::error::Error>> {
+//!     let solver = Dns01Solver::new(dns);
+//!     let account = Account::builder(LETS_ENCRYPT_STAGING_URL)
+//!         .terms_of_service_agreed(true)
+//!         .load_or_create("acme-account.pem")
+//!         .await?;
+//!
+//!     let certificate = account
+//!         .order(["example.com", "*.example.com"])
+//!         .solver(solver)
+//!         .obtain()
+//!         .await?;
+//!     std::fs::write("cert.pem", certificate.fullchain_to_pem())?;
+//!     certificate.private_key().save("key.pem")?;
+//!
+//!     Ok(())
+//! }
+//! # }
+//! ```
 //!
 //! # Platforms
 //!
@@ -25,12 +47,11 @@
 //!
 //! # Trust and proxies
 //!
-//! The CA and the DNS providers are verified against the system's trust store, to which
+//! The CA is verified against the system's trust store, to which
 //! [`AccountBuilder::root_certificates`] adds for a CA with a private root. On Linux the store is
 //! the certificates in the usual places, or those that `SSL_CERT_FILE` and `SSL_CERT_DIR` name.
-//! On a system without any, such as a bare container image, making an account or a DNS provider
-//! fails with "No CA certificates were loaded from the system"; for an account, added roots are
-//! enough.
+//! On a system without any, such as a bare container image, and without added roots, making an
+//! account fails with "No CA certificates were loaded from the system".
 //!
 //! Requests go through the proxy that `HTTPS_PROXY` or `ALL_PROXY` names, unless `NO_PROXY`
 //! exempts their host. It has to be an `http://` proxy: another kind is refused.

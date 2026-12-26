@@ -2,7 +2,10 @@
 
 use hickory_resolver::proto::{
     op::{Message, ResponseCode},
-    rr::{Name, RData, Record, rdata::CNAME},
+    rr::{
+        Name, RData, Record, RecordType,
+        rdata::{CNAME, SOA},
+    },
 };
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
@@ -34,15 +37,30 @@ pub async fn serve(
     address
 }
 
-/// Has CNAMEs and nothing else: `target` gives the one at a name.
-pub async fn cnames(target: impl Fn(&str) -> Option<String> + Send + 'static) -> SocketAddr {
+/// Has `zones`, the CNAMEs that `cname` gives for a name, and nothing else.
+pub async fn names(
+    zones: &'static [&'static str],
+    cname: impl Fn(&str) -> Option<String> + Send + 'static,
+) -> SocketAddr {
     serve(move |query| {
-        let name = query.queries[0].name();
-        let cname = target(&name.to_ascii()).map(|target| {
+        let query = &query.queries[0];
+        let mut name = query.name().clone();
+        let mut answers = Vec::new();
+
+        if let Some(target) = cname(&name.to_ascii()) {
             let target = Name::from_ascii(target).unwrap();
-            Record::from_rdata(name.clone(), 60, RData::CNAME(CNAME(target)))
-        });
-        Ok(cname.into_iter().collect())
+            let cname = RData::CNAME(CNAME(target.clone()));
+            answers.push(Record::from_rdata(name, 60, cname));
+            name = target;
+        }
+        // Of the CNAME's target, if there is one, as a resolver answers.
+        let is_zone = zones.contains(&name.to_ascii().trim_end_matches('.'));
+        if is_zone && query.query_type() == RecordType::SOA {
+            let soa = SOA::new(Name::root(), Name::root(), 1, 0, 0, 0, 0);
+            answers.push(Record::from_rdata(name, 60, RData::SOA(soa)));
+        }
+
+        Ok(answers)
     })
     .await
 }

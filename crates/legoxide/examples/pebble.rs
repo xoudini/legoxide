@@ -30,10 +30,10 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("CHALLTESTSRV_URL").unwrap_or_else(|_| "http://localhost:8055".to_owned());
 
     // Pebble's certificate comes from its own test CA, whose root no system trusts.
-    let root = fs::read("pebble/data/pebble.minica.pem")?;
+    let root = include_bytes!("../../../pebble/data/pebble.minica.pem");
 
     let account = Account::builder(pebble_url)
-        .root_certificates(X509Certificate::from_pem_chain(&root)?)
+        .root_certificates(X509Certificate::from_pem_chain(root)?)
         .terms_of_service_agreed(true)
         .create()
         .await?;

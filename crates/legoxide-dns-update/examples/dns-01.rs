@@ -7,10 +7,8 @@
 // so use another file for another directory. The certificate and its key are written to
 // ./cert.pem and ./key.pem.
 use anyhow::Context as _;
-use legoxide::{
-    Account, LETS_ENCRYPT_STAGING_URL,
-    solver::dns::{DigitalOcean, Dns01Solver},
-};
+use legoxide::{Account, LETS_ENCRYPT_STAGING_URL, solver::dns::Dns01Solver};
+use legoxide_dns_update::{DnsUpdate, dns_update::DnsUpdater};
 use std::fs;
 
 #[tokio::main]
@@ -18,9 +16,10 @@ async fn main() -> anyhow::Result<()> {
     let directory_url =
         std::env::var("ACME_DIRECTORY_URL").unwrap_or_else(|_| LETS_ENCRYPT_STAGING_URL.to_owned());
     let domain = std::env::var("ACME_DOMAIN").context("ACME_DOMAIN must be set")?;
+    let token = std::env::var("DO_AUTH_TOKEN").context("DO_AUTH_TOKEN must be set")?;
 
-    // Or, for Cloudflare: `Dns01Solver::new(Cloudflare::from_env()?)`.
-    let solver = Dns01Solver::new(DigitalOcean::from_env()?);
+    // `DnsUpdater` has a constructor for each of its providers.
+    let solver = Dns01Solver::new(DnsUpdate::new(DnsUpdater::new_digitalocean(token, None)?));
 
     let account = Account::builder(directory_url)
         .terms_of_service_agreed(true)

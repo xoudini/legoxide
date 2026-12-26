@@ -45,7 +45,7 @@ mod tests {
 
     #[test]
     fn exports_the_chain_and_key_it_holds() {
-        let pem = fs::read("pebble/data/cert-chain.pem").unwrap();
+        let pem = fs::read("../../pebble/data/cert-chain.pem").unwrap();
         let chain = X509Certificate::from_pem_chain(&pem).unwrap();
         let ders = |chain: &[X509Certificate]| -> Vec<Vec<u8>> {
             chain.iter().map(|x509| x509.to_der().to_vec()).collect()

@@ -21,6 +21,9 @@ use std::{error::Error, time::Duration};
 
 #[path = "common/mod.rs"]
 mod common;
+#[cfg(feature = "dns-01")]
+#[path = "common/dns.rs"]
+mod dns;
 
 #[path = "integration/account.rs"]
 mod account;
@@ -157,34 +160,28 @@ impl Solver for ExternalHttp01Solver {
 /// whose DNS server is the one Pebble asks.
 #[cfg(feature = "dns-01")]
 mod dns01 {
-    use super::{CHALLTESTSRV_URL, common::dns::cnames, request};
-    use legoxide::solver::dns::{Dns01Solver, DnsProvider, Zone};
+    use super::{CHALLTESTSRV_URL, dns::names, request};
+    use legoxide::solver::dns::{Dns01Solver, DnsProvider};
     use serde::Serialize;
     use std::{error::Error, time::Duration};
 
     /// No nameserver is known for the test names, so the propagation check is off.
     pub async fn solver() -> Dns01Solver<ChallTestSrv> {
         Dns01Solver::new(ChallTestSrv)
-            .resolvers([cnames(|_| None).await])
+            .resolvers([names(&[], |_| None).await])
+            .zones(["com", "test"])
             .propagation_timeout(Duration::ZERO)
     }
 
-    /// Every name is a zone, and a record is known by its name.
+    /// Has no zones, and a record is known by its name.
     #[derive(Debug)]
     pub struct ChallTestSrv;
 
     #[async_trait::async_trait]
     impl DnsProvider for ChallTestSrv {
-        async fn zone_id(
-            &self,
-            name: &str,
-        ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-            Ok(Some(name.to_owned()))
-        }
-
         async fn create_record(
             &self,
-            _zone: &Zone,
+            _zone: &str,
             fqdn: &str,
             value: &str,
         ) -> Result<String, Box<dyn Error + Send + Sync>> {
@@ -200,7 +197,7 @@ mod dns01 {
 
         async fn delete_record(
             &self,
-            _zone: &Zone,
+            _zone: &str,
             record: &str,
         ) -> Result<(), Box<dyn Error + Send + Sync>> {
             let record = Record {

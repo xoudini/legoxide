@@ -135,7 +135,7 @@ mod tests {
     /// A committed two-certificate chain: a leaf for `example.com` /
     /// `www.example.com` followed by the self-signed CA that issued it.
     /// See `pebble/data/README.md` for how it was generated.
-    const CHAIN_PEM: &[u8] = include_bytes!("../pebble/data/cert-chain.pem");
+    const CHAIN_PEM: &[u8] = include_bytes!("../../../pebble/data/cert-chain.pem");
 
     /// SHA-256 of the leaf's DER encoding.
     const LEAF_DIGEST: &str = "aba3a87ea0db8e100165cacc20d6998c25d7d3965eec46e80ae65bd29c11bde3";

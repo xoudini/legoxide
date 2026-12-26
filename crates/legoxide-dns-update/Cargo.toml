@@ -1,0 +1,25 @@
+[package]
+name = "legoxide-dns-update"
+description = "The DNS providers of dns-update for legoxide, an async ACME client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+repository = "https://github.com/xoudini/legoxide"
+readme = "../../README.md"
+keywords = ["acme", "letsencrypt", "dns", "certificate", "async"]
+categories = ["web-programming", "cryptography"]
+include = ["/src", "/examples", "/LICENSE"]
+
+[dependencies]
+dns-update = "0.6.6"
+legoxide = { version = "0.2.0", path = "../legoxide" }
+
+[dev-dependencies]
+anyhow = "1"
+dns-update = { version = "0.6.6", features = ["test_provider"] }
+hickory-resolver = "0.26"
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

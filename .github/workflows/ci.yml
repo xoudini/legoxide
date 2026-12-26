@@ -43,8 +43,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # By name: the other crate turns the features on.
       - name: No default features
-        run: cargo check --all-targets --no-default-features
+        run: cargo check -p legoxide --all-targets --no-default-features
       - name: All features
         run: cargo check --all-targets --all-features
 
@@ -86,7 +87,7 @@ jobs:
           - config: all features
             flags: '--all-features'
           - config: no default features
-            flags: '--no-default-features'
+            flags: '-p legoxide --no-default-features'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -96,13 +97,22 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   msrv:
-    name: MSRV (1.88)
+    name: MSRV (${{ matrix.rust }})
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - crate: legoxide
+            rust: "1.88"
+          - crate: legoxide-dns-update
+            rust: "1.91"
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked --all-targets --all-features
+      - run: cargo check -p ${{ matrix.crate }} --locked --all-targets --all-features
 
   package:
     name: Package

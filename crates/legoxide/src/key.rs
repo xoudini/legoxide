@@ -248,7 +248,7 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> PrivateKey {
-        let pem = fs::read(format!("pebble/data/{name}.pem")).unwrap();
+        let pem = fs::read(format!("../../pebble/data/{name}.pem")).unwrap();
         PrivateKey::from_pem(&pem).unwrap()
     }
 
@@ -446,7 +446,7 @@ mod tests {
             ("rsa_2048", Algorithm::Rsa),
         ];
         for (name, algorithm) in algorithms {
-            let pem = std::fs::read(format!("pebble/data/{name}.pem")).unwrap();
+            let pem = std::fs::read(format!("../../pebble/data/{name}.pem")).unwrap();
             let key = PrivateKey::from_pem(&pem).unwrap();
 
             assert_eq!(key.algorithm, algorithm);

@@ -2,12 +2,12 @@
 
 These PEM files are test fixtures: the private keys are fixtures of the key
 tests and the certificate keys of one Pebble test. `cert-chain.pem` is a
-throwaway chain for the parsing tests in `src/x509.rs` and
-`src/certificate.rs`. They are **not** secrets and protect nothing.
+throwaway chain for the parsing tests in `x509.rs` and `certificate.rs`. They
+are **not** secrets and protect nothing.
 
 `pebble.minica.pem` is the public root of the test CA that Pebble publishes. It
-signed the certificate built into the Pebble image, so the Pebble suite and
-`examples/pebble.rs` trust it instead of switching certificate checks off.
+signed the certificate built into the Pebble image, so the Pebble suite and the
+`pebble` example trust it instead of switching certificate checks off.
 
 That certificate expires: the one in the pinned image, 2.10.1, on 2027-10-03,
 and the suite fails from that day. To move on, raise both image tags in
@@ -37,5 +37,5 @@ cat leaf.pem ca.pem > cert-chain.pem
 ```
 
 Regenerating it changes the leaf's serial, digest and validity, so the
-`digest_sha256`, `not_before` and `not_after` vectors in `src/x509.rs`
-must be updated to match.
+`digest_sha256`, `not_before` and `not_after` vectors in `x509.rs` must be
+updated to match.

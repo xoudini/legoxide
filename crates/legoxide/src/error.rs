@@ -59,13 +59,6 @@ pub enum Error {
     UnsupportedKeyType,
     /// The external account binding HMAC is not Base64 URL-encoded without padding
     InvalidExternalAccountBindingHmac,
-    /// A solver could not be set up
-    InvalidSolverConfiguration {
-        /// The solver's name
-        name: &'static str,
-        /// What is wrong
-        error: Box<dyn StdError + Send + Sync>,
-    },
     /// A key file could not be read or written
     Io(io::Error),
 }
@@ -117,9 +110,6 @@ impl Display for Error {
                 f,
                 "the external account binding HMAC is not Base64 URL-encoded without padding"
             ),
-            Self::InvalidSolverConfiguration { name, error } => {
-                write!(f, "invalid configuration for solver {name:?}: {error}")
-            }
             Self::Io(e) => write!(f, "key file: {e}"),
         }
     }
@@ -129,10 +119,7 @@ impl StdError for Error {
     /// The first cause that [`Display`] does not already print.
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Protocol(e)
-            | Self::Crypto(e)
-            | Self::Solver { source: e, .. }
-            | Self::InvalidSolverConfiguration { error: e, .. } => e.source(),
+            Self::Protocol(e) | Self::Crypto(e) | Self::Solver { source: e, .. } => e.source(),
             Self::Io(e) => e.source(),
             _ => None,
         }

@@ -290,7 +290,7 @@ mod tests {
     #[tokio::test]
     async fn a_bad_setting_is_refused_before_any_request() {
         let builder = || Account::builder("https://ca.test/directory");
-        let rsa = fs::read("pebble/data/rsa_2048.pem").unwrap();
+        let rsa = fs::read("../../pebble/data/rsa_2048.pem").unwrap();
 
         let hmac = builder().external_account("kid", "not base64").create();
         let key = builder().load(PrivateKey::from_pem(&rsa).unwrap());

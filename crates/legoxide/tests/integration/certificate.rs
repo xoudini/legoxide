@@ -163,7 +163,8 @@ async fn obtain_with_a_cname_into_another_zone() {
     let url = format!("{}/set-cname", *super::CHALLTESTSRV_URL);
     let cname = serde_json::json!({ "host": name, "target": target });
     super::request(&url, cname).await.unwrap();
-    let resolver = super::common::dns::cnames(move |asked| (asked == name).then(|| target.into()));
+    let cname = move |asked: &str| (asked == name).then(|| target.into());
+    let resolver = super::dns::names(&[], cname);
 
     let certificate = account()
         .await
@@ -190,7 +191,7 @@ async fn obtain_wildcard_without_dns01() {
 }
 
 fn fixture_key(name: &str) -> PrivateKey {
-    PrivateKey::from_pem(&std::fs::read(format!("pebble/data/{name}.pem")).unwrap()).unwrap()
+    PrivateKey::from_pem(&std::fs::read(format!("../../pebble/data/{name}.pem")).unwrap()).unwrap()
 }
 
 #[test(tokio::test)]

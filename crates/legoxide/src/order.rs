@@ -558,7 +558,7 @@ mod tests {
                 ["certificate"] if self.fault == Fault::SendsNoCertificate => (200, String::new()),
                 ["certificate"] => (
                     200,
-                    fs::read_to_string("pebble/data/cert-chain.pem").unwrap(),
+                    fs::read_to_string("../../pebble/data/cert-chain.pem").unwrap(),
                 ),
                 _ => panic!("unexpected request for {path}"),
             }
@@ -1050,7 +1050,7 @@ mod tests {
     }
 
     fn certificate() -> X509Certificate {
-        let chain = fs::read("pebble/data/cert-chain.pem").unwrap();
+        let chain = fs::read("../../pebble/data/cert-chain.pem").unwrap();
         X509Certificate::from_pem_chain(&chain)
             .unwrap()
             .swap_remove(0)
