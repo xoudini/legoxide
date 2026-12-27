@@ -93,7 +93,7 @@ impl<'a> Order<'a> {
     /// The challenges are presented and cleaned up in a task of their own, so dropping this
     /// future does not leave a challenge behind: every `present` that has started runs to its
     /// end and is then cleaned up, unless a solver panics or the runtime shuts down first.
-    #[instrument(skip_all, err, fields(names = ?self.names))]
+    #[instrument(skip_all, fields(names = ?self.names))]
     pub async fn obtain(self) -> Result<Certificate> {
         if self.names.is_empty() {
             return Err(Error::NoNames);

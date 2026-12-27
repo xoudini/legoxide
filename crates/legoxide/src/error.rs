@@ -385,6 +385,22 @@ mod tests {
     use crate::solver::ChallengeType;
     use std::{error::Error as StdError, fmt, io};
 
+    /// A failed connection as hyper-util reports it: the reason is a cause.
+    #[derive(Debug)]
+    struct Connect(io::Error);
+
+    impl fmt::Display for Connect {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("tcp connect error")
+        }
+    }
+
+    impl StdError for Connect {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.0)
+        }
+    }
+
     fn problem() -> Problem {
         Problem {
             type_: ErrorType::RejectedIdentifier,
@@ -475,22 +491,6 @@ mod tests {
 
     #[test]
     fn a_connection_that_runs_out_of_time_is_both_a_timeout_and_a_failed_connection() {
-        /// A failed connection as hyper-util reports it: the reason is a cause.
-        #[derive(Debug)]
-        struct Connect(io::Error);
-
-        impl fmt::Display for Connect {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("tcp connect error")
-            }
-        }
-
-        impl StdError for Connect {
-            fn source(&self) -> Option<&(dyn StdError + 'static)> {
-                Some(&self.0)
-            }
-        }
-
         let timed_out = Connect(io::Error::new(
             io::ErrorKind::TimedOut,
             "deadline has elapsed",
@@ -508,17 +508,14 @@ mod tests {
         assert!(!refused.is_timeout() && refused.is_connect());
     }
 
-    #[cfg(feature = "dns-01")]
     #[test]
     fn a_printed_cause_passes_its_own_source_on() {
-        use crate::solver::dns::PropagationError;
-
         let error = Error::Solver {
             name: "example.com".to_owned(),
-            source: Box::new(PropagationError::Resolve("no route".into())),
+            source: Box::new(Connect(io::Error::other("no route"))),
         };
 
-        assert!(error.to_string().contains("nameservers"), "{error}");
+        assert!(error.to_string().contains("tcp connect error"), "{error}");
         assert_eq!(error.source().unwrap().to_string(), "no route");
     }
 

@@ -5,12 +5,12 @@
 
 use super::{Challenge, ChallengeType, Solver};
 use hickory_resolver::{
-    TokioResolver,
+    ResolverBuilder, TokioResolver,
     config::{NameServerConfig, ResolverConfig},
     net::{NetError, runtime::TokioRuntimeProvider},
     proto::rr::{
-        Name, Record, RecordData, RecordType,
-        rdata::{CNAME, NS, TXT},
+        Name, RecordData, RecordType,
+        rdata::{CNAME, NS, SOA, TXT},
     },
 };
 use std::{
@@ -23,12 +23,14 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Mutex, time};
-use tracing::{debug, instrument};
+use tracing::{debug, info, instrument};
+
+/// How long the provider gets to answer a call.
+const PATIENCE: Duration = Duration::from_secs(300);
 
 /// A DNS provider's API, as far as the DNS-01 challenge needs it.
 ///
-/// Give its client a timeout: the solver waits for a call as long as it takes, and makes the next
-/// one only then.
+/// A solver and its clones make one call at a time, and give up on one after five minutes.
 ///
 /// ```
 /// use legoxide::solver::{
@@ -70,8 +72,7 @@ pub trait DnsProvider: Send + Sync {
     ///
     /// Two challenges of an order can share a name: `example.com` and `*.example.com` both answer
     /// at `_acme-challenge.example.com`. So the record is added to those already at `fqdn`, and
-    /// replaces none of them. For an API that only replaces them all, read them first: a solver
-    /// and its clones make one call at a time.
+    /// replaces none of them. For an API that only replaces them all, read them first.
     async fn create_record(
         &self,
         zone: &str,
@@ -105,25 +106,28 @@ pub enum Dns01Error {
         /// The name that was asked about.
         name: String,
         /// What went wrong.
-        error: Box<dyn Error + Send + Sync>,
+        reason: String,
+    },
+    /// A nameserver of the zone did not serve the record in time.
+    Timeout {
+        /// The record's name.
+        fqdn: String,
+        /// What the last check found missing, and at which nameserver.
+        reason: String,
     },
 }
 
-impl Error for Dns01Error {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Resolve { error, .. } => Some(error.as_ref()),
-            Self::UnknownZone(_) | Self::InvalidDomain(_) => None,
-        }
-    }
-}
+impl Error for Dns01Error {}
 
 impl Display for Dns01Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownZone(fqdn) => write!(f, "no zone contains {fqdn:?}"),
             Self::InvalidDomain(domain) => write!(f, "{domain:?} is not a domain name"),
-            Self::Resolve { name, .. } => write!(f, "could not look up {name:?}"),
+            Self::Resolve { name, reason } => write!(f, "could not look up {name:?}: {reason}"),
+            Self::Timeout { fqdn, reason } => {
+                write!(f, "timed out waiting for {fqdn} to propagate: {reason}")
+            }
         }
     }
 }
@@ -148,6 +152,8 @@ pub struct Dns01Solver<P> {
     resolvers: Vec<SocketAddr>,
     // None are looked for in DNS.
     zones: Vec<String>,
+    // Where the zone's nameservers listen: 53, but for the tests.
+    nameserver_port: u16,
     propagation_timeout: Duration,
     propagation_interval: Duration,
 }
@@ -161,7 +167,8 @@ impl<P: DnsProvider> Dns01Solver<P> {
             records: Arc::default(),
             resolvers: Vec::new(),
             zones: Vec::new(),
-            propagation_timeout: Duration::from_secs(120),
+            nameserver_port: 53,
+            propagation_timeout: Duration::from_secs(600),
         }
     }
 
@@ -186,7 +193,7 @@ impl<P: DnsProvider> Dns01Solver<P> {
     }
 
     /// How long to wait for the challenge record to reach every authoritative nameserver of
-    /// the zone before giving up. Defaults to 120 seconds; [`Duration::ZERO`] skips the check.
+    /// the zone before giving up. Defaults to ten minutes; [`Duration::ZERO`] skips the check.
     #[must_use]
     pub const fn propagation_timeout(mut self, timeout: Duration) -> Self {
         self.propagation_timeout = timeout;
@@ -227,17 +234,17 @@ impl<P: DnsProvider> Dns01Solver<P> {
 
         Err(Dns01Error::Resolve {
             name,
-            error: "more than ten CNAMEs lead to it".into(),
+            reason: "more than ten CNAMEs lead to it".to_owned(),
         })
     }
 
     /// Where the CNAME at `name` points, if there is one.
     async fn cname(&self, name: &str) -> Result<Option<String>, Dns01Error> {
-        let records = records(&self.resolvers, name, RecordType::CNAME).await?;
+        let records: Vec<CNAME> = self.resolve(name, RecordType::CNAME).await?;
 
-        Ok(records.iter().find_map(|record| {
-            let CNAME(target) = CNAME::try_borrow(&record.data)?;
-            Some(target.to_ascii().trim_end_matches('.').to_ascii_lowercase())
+        Ok(records.first().map(|CNAME(target)| {
+            let target = target.to_ascii();
+            target.trim_end_matches('.').to_ascii_lowercase()
         }))
     }
 
@@ -245,7 +252,7 @@ impl<P: DnsProvider> Dns01Solver<P> {
     async fn zone(&self, fqdn: &str) -> Result<String, Dns01Error> {
         for name in iter::successors(Some(fqdn), |name| Some(name.split_once('.')?.1)) {
             let is_zone = if self.zones.is_empty() {
-                let soa = || records(&self.resolvers, name, RecordType::SOA);
+                let soa = || self.resolve::<SOA>(name, RecordType::SOA);
                 // A TLD is a zone too, but nobody's to make records in.
                 name.contains('.') && !soa().await?.is_empty()
             } else {
@@ -259,6 +266,88 @@ impl<P: DnsProvider> Dns01Solver<P> {
 
         Err(Dns01Error::UnknownZone(fqdn.to_owned()))
     }
+
+    /// Waits until every nameserver of `zone` serves `value` at `fqdn`.
+    async fn propagated(&self, zone: &str, fqdn: &str, value: &str) -> Result<(), Dns01Error> {
+        let mut reason = "no nameserver was asked yet".to_owned();
+        let served = async {
+            // A nameserver can keep giving the answer it gave first for a while, so the first
+            // question waits too: asked before the record is there, it delays seeing the record.
+            time::sleep(self.propagation_interval).await;
+            while let Err(missing) = self.check(zone, fqdn, value).await {
+                debug!(%missing, "the record has not propagated yet");
+                reason = missing.to_string();
+                time::sleep(self.propagation_interval).await;
+            }
+        };
+
+        let served = time::timeout(self.propagation_timeout, served).await;
+        served.map_err(|_| Dns01Error::Timeout {
+            fqdn: fqdn.to_owned(),
+            reason,
+        })
+    }
+
+    /// Fails with what is missing, unless every nameserver of `zone` serves `value` at `fqdn`.
+    async fn check(
+        &self,
+        zone: &str,
+        fqdn: &str,
+        value: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let nameservers: Vec<NS> = self.resolve(zone, RecordType::NS).await?;
+        if nameservers.is_empty() {
+            return Err("the zone has no nameservers".into());
+        }
+
+        // The CA may ask a nameserver that this machine cannot find, so none is skipped.
+        for NS(nameserver) in nameservers {
+            match self.serves(&nameserver, fqdn, value).await {
+                Ok(true) => {}
+                Ok(false) => return Err(format!("{nameserver} does not have it").into()),
+                Err(error) => return Err(format!("asking {nameserver} failed: {error}").into()),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Whether `nameserver` serves `value` at `fqdn`.
+    async fn serves(&self, nameserver: &Name, fqdn: &str, value: &str) -> Result<bool, NetError> {
+        let addresses = self.resolver()?.lookup_ip(nameserver.clone()).await?;
+        let addresses = addresses.iter().map(|ip| (ip, self.nameserver_port).into());
+        let mut resolver = asking(addresses);
+        // It is asked for its own answer, as the CA asks it.
+        resolver.options_mut().recursion_desired = false;
+        let records: Vec<TXT> = records(&resolver.build()?, fqdn, RecordType::TXT).await?;
+
+        // A TXT record is a sequence of character strings; the value is their concatenation.
+        let is_value = |record: &TXT| record.txt_data.concat() == value.as_bytes();
+        Ok(records.iter().any(is_value))
+    }
+
+    /// The records of one type at `name`, from the resolvers.
+    async fn resolve<D: RecordData>(
+        &self,
+        name: &str,
+        record_type: RecordType,
+    ) -> Result<Vec<D>, Dns01Error> {
+        let records = async { records(&self.resolver()?, name, record_type).await };
+        let unresolved = |error: NetError| Dns01Error::Resolve {
+            name: name.to_owned(),
+            reason: error.to_string(),
+        };
+
+        records.await.map_err(unresolved)
+    }
+
+    fn resolver(&self) -> Result<TokioResolver, NetError> {
+        if self.resolvers.is_empty() {
+            return TokioResolver::builder_tokio()?.build();
+        }
+
+        asking(self.resolvers.iter().copied()).build()
+    }
 }
 
 #[async_trait::async_trait]
@@ -267,256 +356,76 @@ impl<P: DnsProvider> Solver for Dns01Solver<P> {
         ChallengeType::Dns01
     }
 
-    #[instrument(skip_all, err, fields(domain = %challenge.domain(), token = %challenge.token()))]
+    #[instrument(skip_all, fields(domain = %challenge.domain(), token = %challenge.token()))]
     async fn present(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
         let value = challenge.dns_value();
         let fqdn = self.record_name(challenge.domain()).await?;
         let zone = self.zone(&fqdn).await?;
 
         let mut records = self.records.lock().await;
-        let record = self.provider.create_record(&zone, &fqdn, &value).await?;
+        let record = in_time(self.provider.create_record(&zone, &fqdn, &value)).await?;
         // Kept before waiting, so that the record is cleaned up if the wait fails.
         records.insert(challenge.token().to_owned(), (zone.clone(), record));
         drop(records);
 
         if !self.propagation_timeout.is_zero() {
-            poll(
-                || authorities(&self.resolvers, &zone),
-                &fqdn,
-                &value,
-                self.propagation_timeout,
-                self.propagation_interval,
-            )
-            .await?;
+            info!(%fqdn, "waiting for the zone's nameservers to serve the record");
+            self.propagated(&zone, &fqdn, &value).await?;
         }
 
         Ok(())
     }
 
-    #[instrument(skip_all, err, fields(domain = %challenge.domain(), token = %challenge.token()))]
+    #[instrument(skip_all, fields(domain = %challenge.domain(), token = %challenge.token()))]
     async fn cleanup(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut records = self.records.lock().await;
         let Some((zone, record)) = records.remove(challenge.token()) else {
             return Ok(());
         };
 
-        self.provider.delete_record(&zone, &record).await
+        in_time(self.provider.delete_record(&zone, &record)).await
     }
 }
 
-/// Why the propagation wait of [`Dns01Solver`] failed.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum PropagationError {
-    /// The zone's authoritative nameservers could not be determined.
-    Resolve(Box<dyn Error + Send + Sync>),
-    /// The record was not served by every authoritative nameserver in time.
-    Timeout {
-        /// The name that was polled.
-        fqdn: String,
-    },
+/// What the provider answers to `call`, if it does so in time.
+async fn in_time<T>(
+    call: impl Future<Output = Result<T, Box<dyn Error + Send + Sync>>>,
+) -> Result<T, Box<dyn Error + Send + Sync>> {
+    let answer = time::timeout(PATIENCE, call).await;
+    answer.map_err(|_| format!("the provider did not answer within {PATIENCE:?}"))?
 }
 
-impl Error for PropagationError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Resolve(e) => Some(e.as_ref()),
-            Self::Timeout { .. } => None,
+/// A resolver that asks `servers`.
+fn asking(servers: impl Iterator<Item = SocketAddr>) -> ResolverBuilder<TokioRuntimeProvider> {
+    let servers = servers.map(|address| {
+        let mut server = NameServerConfig::udp_and_tcp(address.ip());
+        for connection in &mut server.connections {
+            connection.port = address.port();
         }
-    }
-}
+        server
+    });
+    let config = ResolverConfig::from_parts(None, vec![], servers.collect());
 
-impl Display for PropagationError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Resolve(_) => write!(f, "could not resolve the zone's nameservers"),
-            Self::Timeout { fqdn } => write!(f, "timed out waiting for {fqdn} to propagate"),
-        }
-    }
-}
-
-type Nameservers = Vec<(Name, Vec<NameServerConfig>)>;
-
-fn name_server(address: SocketAddr) -> NameServerConfig {
-    let mut server = NameServerConfig::udp_and_tcp(address.ip());
-    for connection in &mut server.connections {
-        connection.port = address.port();
-    }
-    server
-}
-
-/// A resolver that asks `addresses`, or the system's if there are none.
-fn resolver(addresses: &[SocketAddr]) -> Result<TokioResolver, NetError> {
-    if addresses.is_empty() {
-        return TokioResolver::builder_tokio()?.build();
-    }
-
-    let servers = addresses.iter().copied().map(name_server).collect();
-    let config = ResolverConfig::from_parts(None, vec![], servers);
-    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default()).build()
+    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
 }
 
 /// The records of one type at `name`. That there are none is not an error.
-async fn records(
-    resolvers: &[SocketAddr],
+async fn records<D: RecordData>(
+    resolver: &TokioResolver,
     name: &str,
     record_type: RecordType,
-) -> Result<Vec<Record>, Dns01Error> {
-    let lookup = async {
-        let name = Name::from_ascii(absolute(name))?;
-        let resolver = resolver(resolvers)?;
-        let lookup = resolver.lookup(name.clone(), record_type).await?;
-        // A CNAME at `name` comes along, and so do the records of the name it points to.
-        let asked = |r: &&Record| r.name == name && r.record_type() == record_type;
-        Ok::<_, NetError>(lookup.answers().iter().filter(asked).cloned().collect())
+) -> Result<Vec<D>, NetError> {
+    // The trailing dot keeps the resolver's search list out of it.
+    let name = Name::from_ascii(format!("{name}."))?;
+    let lookup = match resolver.lookup(name.clone(), record_type).await {
+        Err(error) if error.is_no_records_found() => return Ok(Vec::new()),
+        lookup => lookup?,
     };
 
-    match lookup.await {
-        Ok(records) => Ok(records),
-        Err(error) if error.is_no_records_found() => Ok(Vec::new()),
-        Err(error) => Err(Dns01Error::Resolve {
-            name: name.to_owned(),
-            error: error.to_string().into(),
-        }),
-    }
-}
-
-/// Keeps the resolver's error as text, so that its type is not exposed.
-#[expect(clippy::needless_pass_by_value, reason = "an argument of `map_err`")]
-fn unresolved(error: NetError) -> PropagationError {
-    PropagationError::Resolve(error.to_string().into())
-}
-
-/// The zone's authoritative nameservers and their addresses.
-async fn authorities(
-    resolvers: &[SocketAddr],
-    zone: &str,
-) -> Result<Nameservers, PropagationError> {
-    let resolver = resolver(resolvers).map_err(unresolved)?;
-    let nameservers = resolver
-        .ns_lookup(absolute(zone))
-        .await
-        .map_err(unresolved)?;
-
-    let mut authorities = Vec::new();
-    for record in nameservers.answers() {
-        let Some(NS(nameserver)) = NS::try_borrow(&record.data) else {
-            continue;
-        };
-
-        // The CA may ask a nameserver this machine cannot find, so it cannot be skipped.
-        let addresses = resolver
-            .lookup_ip(nameserver.clone())
-            .await
-            .map_err(unresolved)?;
-        let server_configs = addresses.iter().map(NameServerConfig::udp_and_tcp);
-        authorities.push((nameserver.clone(), server_configs.collect()));
-    }
-
-    if authorities.is_empty() {
-        return Err(PropagationError::Resolve(
-            "the zone has no nameservers".into(),
-        ));
-    }
-
-    Ok(authorities)
-}
-
-/// Asks each nameserver, at any of its addresses, once per `interval` until all of them serve
-/// `expected` as a TXT record at `fqdn`, or `timeout` elapses. Finding the nameservers counts
-/// towards `timeout`, and is tried again after `interval` if it fails: a resolver that has a bad
-/// moment is no reason to give the order up.
-async fn poll<F: Future<Output = Result<Nameservers, PropagationError>>>(
-    nameservers: impl Fn() -> F + Sync,
-    fqdn: &str,
-    expected: &str,
-    timeout: Duration,
-    interval: Duration,
-) -> Result<(), PropagationError> {
-    let name = absolute(fqdn);
-    // Why the nameservers are not found yet, which is the error if time runs out before they are.
-    let mut not_found = None;
-    let polled = time::timeout(timeout, async {
-        let found = loop {
-            match nameservers().await {
-                Ok(found) => break found,
-                Err(error) => {
-                    debug!(?error, "nameserver lookup failed");
-                    not_found = Some(error);
-                }
-            }
-            time::sleep(interval).await;
-        };
-        not_found = None;
-
-        let mut authorities = Vec::new();
-        for (nameserver, server_configs) in found {
-            let config = ResolverConfig::from_parts(None, vec![], server_configs);
-            let mut resolver =
-                TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
-            // The nameserver is asked for its own answer, as the CA asks it.
-            resolver.options_mut().recursion_desired = false;
-            authorities.push((nameserver, resolver.build().map_err(unresolved)?));
-        }
-
-        // A nameserver can keep giving the answer it gave first for a while, so the first
-        // question waits too: asked before the record is there, it delays seeing the record.
-        loop {
-            time::sleep(interval).await;
-            if served_by_all(&authorities, &name, expected).await {
-                return Ok(());
-            }
-        }
-    })
-    .await;
-
-    polled.unwrap_or_else(|_| {
-        Err(not_found.unwrap_or_else(|| PropagationError::Timeout {
-            fqdn: fqdn.to_owned(),
-        }))
-    })
-}
-
-/// Whether every authoritative nameserver currently serves `expected` at `name`.
-async fn served_by_all(authorities: &[(Name, TokioResolver)], name: &str, expected: &str) -> bool {
-    for (nameserver, authority) in authorities {
-        // The record was just created, so never answer from cache.
-        authority.clear_cache();
-
-        let served = match authority.txt_lookup(name).await {
-            Ok(lookup) => txt_matches(
-                lookup
-                    .answers()
-                    .iter()
-                    .filter_map(|record| TXT::try_borrow(&record.data)),
-                expected,
-            ),
-            // The record may simply not be there yet, but it may also be REFUSED or unreachable.
-            Err(error) => {
-                debug!(%error, %nameserver, "TXT lookup failed");
-                false
-            }
-        };
-
-        if !served {
-            return false;
-        }
-    }
-
-    true
-}
-
-/// `name` with a trailing dot, so lookups skip the resolver's search list.
-fn absolute(name: &str) -> String {
-    format!("{name}.")
-}
-
-/// Whether any of `records` carries exactly `expected`.
-fn txt_matches<'a>(records: impl IntoIterator<Item = &'a TXT>, expected: &str) -> bool {
-    // A TXT record is a sequence of character strings; the value is their concatenation.
-    records
-        .into_iter()
-        .any(|record| record.txt_data.concat() == expected.as_bytes())
+    // A CNAME at `name` comes along, and so do the records of the name it points to.
+    let at_name = lookup.answers().iter().filter(|record| record.name == name);
+    let of_type = at_name.filter_map(|record| D::try_borrow(&record.data).cloned());
+    Ok(of_type.collect())
 }
 
 #[cfg(test)]
@@ -526,24 +435,23 @@ mod dns_server;
 #[cfg(test)]
 mod tests {
     use super::{
-        Dns01Error, Dns01Solver, DnsProvider, Nameservers, PropagationError,
+        Dns01Error, Dns01Solver, DnsProvider,
         dns_server::{names, serve},
-        name_server, poll, txt_matches,
     };
     use crate::solver::{Challenge, Solver};
-    use hickory_resolver::{
-        config::NameServerConfig,
-        proto::{
-            op::ResponseCode,
-            rr::{Name, RData, Record, RecordType, rdata::TXT},
+    use hickory_resolver::proto::{
+        op::ResponseCode,
+        rr::{
+            Name, RData, Record, RecordType,
+            rdata::{A, NS, TXT},
         },
     };
     use parking_lot::Mutex;
     use std::{
         error::Error,
-        future::{Ready, pending, ready},
+        future::pending,
         net::SocketAddr,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::atomic::{AtomicUsize, Ordering},
         time::{Duration, Instant},
     };
     use tokio::{join, time};
@@ -717,22 +625,137 @@ mod tests {
         }
     }
 
+    /// The solver of a zone with two nameservers. Both are at the address of the resolver that
+    /// names them, and `has_record` says of each question for the record whether it is there.
+    async fn zone(
+        has_record: impl Fn(usize) -> Result<bool, ResponseCode> + Send + 'static,
+    ) -> Dns01Solver<Memory> {
+        let questions = AtomicUsize::new(0);
+        let address = serve(move |message| {
+            let query = &message.queries[0];
+            let nameserver = |name| RData::NS(NS(Name::from_ascii(name).unwrap()));
+            let txt = |strings: &[&str]| {
+                let strings = strings.iter().map(|string| string.as_bytes());
+                RData::TXT(TXT::try_new(strings).unwrap())
+            };
+
+            let records = match query.query_type() {
+                RecordType::NS => ["ns1.example.com.", "ns2.example.com."]
+                    .map(nameserver)
+                    .to_vec(),
+                RecordType::A => vec![RData::A(A::new(127, 0, 0, 1))],
+                // The CA does not ask a nameserver to recurse.
+                RecordType::TXT if !message.metadata.recursion_desired => {
+                    let mut records = vec![txt(&["another challenge's"])];
+                    if has_record(questions.fetch_add(1, Ordering::Relaxed))? {
+                        // The strings of a record are one value.
+                        let halves: [_; 2] = VALUE.split_at(20).into();
+                        records.push(txt(&halves));
+                    }
+                    records
+                }
+                _ => Vec::new(),
+            };
+
+            let record = |data| Record::from_rdata(query.name().clone(), 0, data);
+            Ok(records.into_iter().map(record).collect())
+        })
+        .await;
+
+        let mut solver = solver(address).zones(["example.com"]);
+        solver.nameserver_port = address.port();
+        solver
+    }
+
     #[tokio::test]
-    async fn a_record_that_does_not_propagate_is_still_cleaned_up() {
-        // The zone has nameservers, but not by the resolver that the solver is told to ask.
-        let solver = solver(names(&["example.com"], |_| None).await)
-            .propagation_timeout(Duration::from_millis(200))
-            .propagation_interval(Duration::from_millis(10));
+    async fn present_waits_until_every_nameserver_has_the_record() {
+        // The second nameserver is asked once the first has it, so this takes three checks.
+        let solver = zone(|question| Ok([false, true, false, true, true][question])).await;
+        let interval = Duration::from_millis(50);
+        let solver = solver
+            .propagation_timeout(Duration::from_secs(5))
+            .propagation_interval(interval);
+        let started = Instant::now();
 
-        let presented = solver.present(&challenge("example.com")).await;
-        solver.cleanup(&challenge("example.com")).await.unwrap();
+        solver.present(&challenge("example.com")).await.unwrap();
 
-        let error = presented.unwrap_err();
-        assert!(
-            matches!(error.downcast_ref(), Some(PropagationError::Resolve(_))),
-            "{error}"
-        );
-        assert!(solver.provider.0.lock()[1].starts_with("delete "));
+        // An interval goes before each of them, the first included.
+        assert!(started.elapsed() >= 3 * interval);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_says_what_is_missing_and_the_record_is_still_cleaned_up() {
+        for (solver, missing) in [
+            (
+                zone(|question| Ok(question % 2 == 0)).await,
+                "ns2.example.com. does not have it",
+            ),
+            (
+                zone(|_| Err(ResponseCode::Refused)).await,
+                "asking ns1.example.com. failed: DNS error: error response: Query Refused",
+            ),
+            (
+                solver(names(&["example.com"], |_| None).await),
+                "the zone has no nameservers",
+            ),
+        ] {
+            let solver = solver
+                .propagation_timeout(Duration::from_millis(500))
+                .propagation_interval(Duration::from_millis(10));
+
+            let presented = solver.present(&challenge("example.com")).await;
+            solver.cleanup(&challenge("example.com")).await.unwrap();
+
+            assert_eq!(
+                presented.unwrap_err().to_string(),
+                format!(
+                    "timed out waiting for _acme-challenge.example.com to propagate: {missing}"
+                )
+            );
+            assert!(solver.provider.0.lock()[1].starts_with("delete "));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_never_answers_is_given_up_on() {
+        /// Its calls never end. Time, once it is paused, moves on to the next timeout.
+        struct Silent;
+
+        #[async_trait::async_trait]
+        impl DnsProvider for Silent {
+            async fn create_record(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<String, Box<dyn Error + Send + Sync>> {
+                time::pause();
+                pending().await
+            }
+
+            async fn delete_record(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), Box<dyn Error + Send + Sync>> {
+                pending().await
+            }
+        }
+
+        let resolver = names(&["example.com"], |_| None).await;
+        let solver = Dns01Solver::new(Silent).resolvers([resolver]);
+        let challenge = challenge("example.com");
+
+        let created = solver.present(&challenge).await;
+        let mut records = solver.records.lock().await;
+        records.insert(challenge.token().to_owned(), <_>::default());
+        drop(records);
+        let deleted = solver.cleanup(&challenge).await;
+
+        for answer in [created, deleted] {
+            let error = answer.unwrap_err().to_string();
+            assert_eq!(error, "the provider did not answer within 300s");
+        }
     }
 
     #[tokio::test]
@@ -808,180 +831,5 @@ mod tests {
         solver.cleanup(&challenge("example.com")).await.unwrap();
 
         assert_eq!(*solver.provider.0.lock(), [""; 0]);
-    }
-
-    /// A nameserver that answers every query with a TXT record holding `value`, unless the query
-    /// asks it to recurse.
-    async fn nameserver(value: &'static str) -> (Name, Vec<NameServerConfig>) {
-        let address = serve(move |query| {
-            let value = if query.metadata.recursion_desired {
-                "recursion desired"
-            } else {
-                value
-            };
-            let name = query.queries[0].name().clone();
-            let txt = RData::TXT(TXT::try_from(value.to_owned()).unwrap());
-            Ok(vec![Record::from_rdata(name, 0, txt)])
-        });
-
-        (Name::root(), vec![name_server(address.await)])
-    }
-
-    #[tokio::test]
-    async fn poll_succeeds_once_every_nameserver_serves_the_value() {
-        let nameservers = vec![nameserver("digest").await, nameserver("digest").await];
-
-        let result = poll(
-            || ready(Ok(nameservers.clone())),
-            "_acme-challenge.example.com",
-            "digest",
-            Duration::from_secs(5),
-            Duration::from_millis(10),
-        )
-        .await;
-
-        assert!(result.is_ok(), "{result:?}");
-    }
-
-    #[tokio::test]
-    async fn the_first_question_waits_one_interval() {
-        let interval = Duration::from_millis(50);
-        let nameservers = vec![nameserver("digest").await];
-        let started = Instant::now();
-
-        poll(
-            || ready(Ok(nameservers.clone())),
-            "_acme-challenge.example.com",
-            "digest",
-            Duration::from_secs(5),
-            interval,
-        )
-        .await
-        .unwrap();
-
-        assert!(started.elapsed() >= interval);
-    }
-
-    #[tokio::test]
-    async fn poll_times_out_while_a_nameserver_lacks_the_value() {
-        let nameservers = vec![nameserver("digest").await, nameserver("stale").await];
-
-        let result = poll(
-            || ready(Ok(nameservers.clone())),
-            "_acme-challenge.example.com",
-            "digest",
-            Duration::from_millis(100),
-            Duration::from_millis(10),
-        )
-        .await;
-
-        assert!(
-            matches!(result, Err(PropagationError::Timeout { .. })),
-            "{result:?}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn poll_times_out_while_the_nameservers_are_being_found() {
-        let result = poll(
-            pending,
-            "_acme-challenge.example.com",
-            "digest",
-            Duration::from_secs(120),
-            Duration::from_secs(2),
-        )
-        .await;
-
-        assert!(
-            matches!(result, Err(PropagationError::Timeout { .. })),
-            "{result:?}"
-        );
-    }
-
-    /// A lookup that fails the first time it is made, and finds `nameservers` after that.
-    fn found_at_the_second_try(
-        nameservers: Nameservers,
-    ) -> impl Fn() -> Ready<Result<Nameservers, PropagationError>> {
-        let failed = AtomicBool::new(false);
-        move || {
-            ready(if failed.swap(true, Ordering::Relaxed) {
-                Ok(nameservers.clone())
-            } else {
-                Err(PropagationError::Resolve("no answer".into()))
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn poll_looks_for_the_nameservers_again_after_a_failed_lookup() {
-        let nameservers = vec![nameserver("digest").await];
-
-        let result = poll(
-            found_at_the_second_try(nameservers),
-            "_acme-challenge.example.com",
-            "digest",
-            Duration::from_secs(5),
-            Duration::from_millis(10),
-        )
-        .await;
-
-        assert!(result.is_ok(), "{result:?}");
-    }
-
-    #[tokio::test]
-    async fn a_failed_lookup_is_not_the_error_once_the_nameservers_are_found() {
-        let nameservers = vec![nameserver("stale").await];
-
-        let result = poll(
-            found_at_the_second_try(nameservers),
-            "_acme-challenge.example.com",
-            "digest",
-            Duration::from_millis(100),
-            Duration::from_millis(10),
-        )
-        .await;
-
-        assert!(
-            matches!(result, Err(PropagationError::Timeout { .. })),
-            "{result:?}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn nameservers_that_are_never_found_are_the_error_once_time_is_up() {
-        let timeout = Duration::from_secs(120);
-        let started = time::Instant::now();
-
-        let result = poll(
-            || ready(Err(PropagationError::Resolve("no answer".into()))),
-            "_acme-challenge.example.com",
-            "digest",
-            timeout,
-            Duration::from_secs(2),
-        )
-        .await;
-
-        assert!(
-            matches!(result, Err(PropagationError::Resolve(_))),
-            "{result:?}"
-        );
-        assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
-    }
-
-    #[test]
-    fn txt_matches_joins_character_strings() {
-        let record = TXT::try_new(["abc", "def"].map(str::as_bytes).into_iter()).unwrap();
-
-        assert!(txt_matches([&record], "abcdef"));
-        assert!(!txt_matches([&record], "abc"));
-    }
-
-    #[test]
-    fn txt_matches_any_record_at_the_name() {
-        let other = TXT::try_from(String::from("other")).unwrap();
-        let wanted = TXT::try_from(String::from("wanted")).unwrap();
-
-        assert!(txt_matches([&other, &wanted], "wanted"));
-        assert!(!txt_matches([&other], "wanted"));
     }
 }

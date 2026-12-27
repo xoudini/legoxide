@@ -64,7 +64,7 @@ impl AccountBuilder {
 
     /// A new account, with a new ECDSA P-256 key. Keep [`Account::private_key`]: it is the only
     /// way back to the account.
-    #[instrument(skip_all, err)]
+    #[instrument(skip_all)]
     pub async fn create(self) -> Result<Account> {
         self.new_account().await
     }
@@ -102,7 +102,7 @@ impl AccountBuilder {
     /// The account that `key` belongs to, which is an ECDSA P-256 key. An account the CA does
     /// not know is its `accountDoesNotExist` error, and nothing is created. Contacts, terms of
     /// service and the external account are for new accounts, and unused here.
-    #[instrument(skip_all, err)]
+    #[instrument(skip_all)]
     pub async fn load(self, key: PrivateKey) -> Result<Account> {
         if !key.is_ec_p256() {
             return Err(Error::UnsupportedKeyType);
@@ -210,7 +210,7 @@ impl Account {
 
     /// When the CA wants `certificate` renewed: its ACME renewal information (ARI,
     /// [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html)). `None` if the CA has none.
-    #[instrument(skip_all, err, fields(certificate = %certificate.digest_sha256()))]
+    #[instrument(skip_all, fields(certificate = %certificate.digest_sha256()))]
     pub async fn renewal_info(&self, certificate: &X509Certificate) -> Result<Option<RenewalInfo>> {
         let (info, retry_after) = match self.inner.renewal_info(&certificate.identifier()?).await {
             Err(instant_acme::Error::Unsupported(_)) => return Ok(None),
@@ -233,7 +233,6 @@ impl Account {
     /// Revokes a certificate that this account obtained, optionally giving the reason.
     #[instrument(
         skip_all,
-        err,
         fields(account = %self.id(), certificate = %certificate.digest_sha256(), ?reason),
     )]
     pub async fn revoke(
@@ -252,7 +251,7 @@ impl Account {
 
     /// Deactivates the account for good: the CA refuses whatever it asks for from then on. The
     /// certificates it obtained are not revoked.
-    #[instrument(skip_all, err, fields(account = %self.id()))]
+    #[instrument(skip_all, fields(account = %self.id()))]
     pub async fn deactivate(self) -> Result<()> {
         self.inner.deactivate().await.map_err(http::error)
     }
