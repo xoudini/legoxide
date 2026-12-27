@@ -32,13 +32,14 @@ use std::{
 };
 use tokio::{sync::Mutex, time};
 use tower_service::Service;
+use tracing::warn;
 
 const MAX_BODY_BYTES: usize = 1 << 20;
 
 /// How much of a response that is not a problem document an error carries.
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 
-/// The longest that a CA can make a poll wait, in seconds.
+/// The longest that a CA can make a request wait, in seconds.
 const MAX_RETRY_AFTER: u64 = 60;
 
 /// How far apart nonces are asked for. Every order and every revocation starts by asking for
@@ -51,6 +52,8 @@ type BoxError = Box<dyn StdError + Send + Sync>;
 pub struct Client {
     inner: legacy::Client<HttpsConnector<Connector>, Full<Bytes>>,
     timeout: Duration,
+    // How long to wait before each new attempt at a request that failed.
+    backoff: [Duration; 3],
     // RFC 8555 requires `https` of ACME requests. Tests against a local server switch it off.
     https_only: bool,
     // When the next nonce may be asked for.
@@ -92,6 +95,7 @@ impl Client {
         Ok(Self {
             inner: legacy::Client::builder(TokioExecutor::new()).build(connector),
             timeout: Duration::from_secs(30),
+            backoff: [1, 2, 4].map(Duration::from_secs),
             https_only: true,
             nonce_at: Arc::new(Mutex::new(time::Instant::now())),
         })
@@ -131,7 +135,7 @@ impl Client {
 }
 
 /// A request of instant-acme's, with what instant-acme leaves out: the timeout and the rest of
-/// [`Client::send`], `https` only, a refused connection tried again, and an error that it would
+/// [`Client::send`], `https` only, a request that failed made again, and an error that it would
 /// misread or ignore reported as it came.
 impl instant_acme::HttpClient for Client {
     fn request(
@@ -161,14 +165,23 @@ impl instant_acme::HttpClient for Client {
                 *next = time::Instant::now() + NONCE_SPACING;
             }
 
-            // Without a connection nothing was sent, so trying again spends no nonce.
-            let mut retries = 3;
-            let mut response = loop {
-                match client.send(request.clone()).await {
-                    Err(error) if error.is_connect() && retries > 0 => retries -= 1,
-                    result => break result.map_err(|error| ours(error.into()))?,
-                }
-            };
+            // A CA that has seen the request already refuses its nonce and sends a new one, with
+            // which instant-acme signs the request again.
+            let mut answer = client.send(request.clone()).await;
+            for wait in client.backoff {
+                let (failure, asked) = match &answer {
+                    Err(error) => (error.to_string(), None),
+                    Ok(response) if response.status().is_server_error() => {
+                        (response.status().to_string(), retry_after(response))
+                    }
+                    Ok(_) => break,
+                };
+                warn!(url = %request.uri(), failure, "making a request again");
+                let asked = asked.unwrap_or(0).min(MAX_RETRY_AFTER);
+                time::sleep(wait.max(Duration::from_secs(asked))).await;
+                answer = client.send(request.clone()).await;
+            }
+            let mut response = answer.map_err(|error| ours(error.into()))?;
 
             let status = response.status();
             if !status.is_success() {
@@ -208,9 +221,8 @@ impl instant_acme::HttpClient for Client {
             // instant-acme waits as long as the CA says. A wait past its deadline ends the order
             // at once, and a number of seconds too large for a point in time makes it panic. A
             // date is not waited for at all.
+            let seconds = retry_after(&response);
             if let Some(after) = response.headers_mut().remove(RETRY_AFTER) {
-                let seconds = after.to_str().ok();
-                let seconds = seconds.and_then(|after| after.trim().parse::<u64>().ok());
                 let after = match (seconds, method == Method::GET) {
                     (Some(seconds), false) => Some(seconds.min(MAX_RETRY_AFTER).into()),
                     (None, false) => None,
@@ -232,6 +244,12 @@ impl instant_acme::HttpClient for Client {
             Ok(response.map(Full::new).into())
         })
     }
+}
+
+/// The number of seconds that the CA asks to wait for, unless it names a date.
+fn retry_after(response: &Response<Bytes>) -> Option<u64> {
+    let after = response.headers().get(RETRY_AFTER)?;
+    after.to_str().ok()?.trim().parse().ok()
 }
 
 /// The part of a directory that instant-acme uses unchecked.
@@ -498,6 +516,7 @@ mod tests {
     async fn acme(method: Method, url: &str) -> Result<BytesResponse, Error> {
         let mut client = Client::new(&[]).unwrap();
         client.https_only = false;
+        client.backoff = [Duration::ZERO; 3];
         let request = Request::builder().method(method).uri(url);
         let request = request.body(BodyWrapper::default()).unwrap();
         client.request(request).await.map_err(error)
@@ -508,11 +527,11 @@ mod tests {
         let long = "€".repeat(1400);
         let responses = [
             canned::response(404, &[], "not found"),
-            canned::response(502, &[], "<html>bad gateway</html>"),
+            canned::response(403, &[], "<html>forbidden</html>"),
             canned::response(301, &[("location", "https://elsewhere.test/")], ""),
             canned::response(307, &[], r#"{"type":"about:blank","status":307}"#),
             canned::response(400, &[], "{}"),
-            canned::response(500, &[], &long),
+            canned::response(400, &[], &long),
         ];
         let (url, _) = canned::serve(responses.to_vec()).await;
 
@@ -537,7 +556,7 @@ mod tests {
             errors,
             [
                 (404, "not found".to_owned()),
-                (502, "<html>bad gateway</html>".to_owned()),
+                (403, "<html>forbidden</html>".to_owned()),
                 (301, String::new()),
                 // A redirect is not a refusal, whatever its body looks like.
                 (307, r#"{"type":"about:blank","status":307}"#.to_owned()),
@@ -547,18 +566,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_failed_connection_is_tried_again() {
-        let too_long = canned::response(200, &[], &"x".repeat(MAX_BODY_BYTES + 1));
-        let (url, _) = canned::serve(vec![too_long]).await;
+    async fn a_request_that_fails_is_made_again() {
+        let responses = [
+            // The server hangs up.
+            String::new(),
+            canned::response(503, &[("retry-after", "1")], "busy"),
+            canned::response(200, &[], ""),
+        ];
+        let (url, _) = canned::serve(responses.to_vec()).await;
+        let started = Instant::now();
 
-        let result = acme(Method::POST, &url)
-            .await
-            .map(|response| response.parts);
+        let response = acme(Method::POST, &url).await.unwrap();
+
+        assert_eq!(response.parts.status, 200);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_keeps_failing_is_given_up() {
+        let bad_gateway = canned::response(502, &[], "<html>bad gateway</html>");
+        let (url, server) = canned::serve(vec![bad_gateway; 4]).await;
+
+        let result = acme(Method::POST, &url).await.map(|answer| answer.parts);
 
         assert!(
-            matches!(result, Err(Error::Transport(ref e)) if !e.is_connect()),
+            matches!(result, Err(Error::UnexpectedResponse { status: 502, .. })),
             "{result:?}"
         );
+        assert_eq!(server.await.unwrap().len(), 4);
     }
 
     /// It tries again after a bad nonce, but does not look at every other answer.
@@ -651,33 +686,6 @@ mod tests {
 
         assert_eq!(response.parts.status, 200);
         assert_eq!(response.parts.headers["replay-nonce"], "nonce");
-    }
-
-    #[tokio::test]
-    async fn a_failed_connection_is_tried_three_more_times() {
-        // A proxy that hangs up on every tunnel it is asked for.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = format!("http://{}", listener.local_addr().unwrap());
-        let attempts = Arc::new(Mutex::new(0));
-        let count = Arc::clone(&attempts);
-        tokio::spawn(async move {
-            loop {
-                drop(listener.accept().await.unwrap());
-                *count.lock() += 1;
-            }
-        });
-        let client = Client::with_proxies(&[], Matcher::builder().all(proxy).build()).unwrap();
-
-        let request = Request::post("https://ca.test/order");
-        let request = request.body(BodyWrapper::default()).unwrap();
-        let result = client.request(request).await.map(|response| response.parts);
-
-        let result = result.map_err(error);
-        assert!(
-            matches!(result, Err(Error::Transport(ref e)) if e.is_connect()),
-            "{result:?}"
-        );
-        assert_eq!(*attempts.lock(), 4);
     }
 
     #[tokio::test]
