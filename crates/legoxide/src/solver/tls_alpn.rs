@@ -2,30 +2,23 @@ use super::{
     Challenge, ChallengeType, Solver,
     common::{Challenges, SolverHandle, serve},
 };
-use rcgen::{CertificateParams, CustomExtension, KeyPair, SanType, string::Ia5String};
-use std::{error::Error, io, net::SocketAddr, sync::Arc, time::Duration};
+use rcgen::{CertificateParams, CustomExtension, KeyPair};
+use std::{error::Error, io, net::SocketAddr, sync::Arc};
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
-    time,
 };
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
         ServerConfig,
-        crypto::ring,
         server::{ClientHello, ResolvesServerCert},
         sign::CertifiedKey,
     },
 };
-use tracing::{debug, instrument};
+use tracing::debug;
 
 const ACME_TLS_1: &[u8] = b"acme-tls/1";
-
-/// How long a peer may take to complete the TLS handshake. The listener is
-/// public, so a client that connects and then stalls must not hold a task and a
-/// file descriptor indefinitely.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Answers TLS-ALPN-01 challenges. Clones share their challenges, and only a started solver
 /// answers: keep the [`SolverHandle`] that [`TlsAlpn01Solver::start`] returns for as long as
@@ -50,10 +43,16 @@ impl TlsAlpn01Solver {
 
     /// Start the solver in a separate task using the given listener.
     pub fn start_with_listener(&self, listener: TcpListener) -> io::Result<SolverHandle> {
-        let acceptor = new_acceptor(Challenges::clone(&self.challenges))?;
+        let mut config = ServerConfig::builder_with_provider(crate::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Resolver(Challenges::clone(&self.challenges))));
+        config.alpn_protocols = vec![ACME_TLS_1.to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(config));
 
-        Ok(serve(listener, move |socket, address| {
-            handler(socket, address, acceptor.clone())
+        Ok(serve(listener, move |stream| {
+            handshake(acceptor.clone(), stream)
         }))
     }
 }
@@ -64,29 +63,19 @@ impl Solver for TlsAlpn01Solver {
         ChallengeType::TlsAlpn01
     }
 
-    #[instrument(skip_all, err, fields(domain = %challenge.domain(), token = %challenge.token()))]
     async fn present(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
         let certificate = generate_certificate(challenge).map_err(|e| e.to_string())?;
-
-        let mut challenges = self.challenges.write();
-        challenges.insert(
-            challenge.domain().to_ascii_lowercase(),
-            (challenge.token().to_owned(), Arc::new(certificate)),
-        );
+        let domain = challenge.domain().to_ascii_lowercase();
+        let answer = (challenge.token().to_owned(), Arc::new(certificate));
+        self.challenges.write().insert(domain, answer);
 
         Ok(())
     }
 
-    #[instrument(skip_all, err, fields(domain = %challenge.domain(), token = %challenge.token()))]
     async fn cleanup(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let domain = challenge.domain().to_ascii_lowercase();
+        // A later challenge for the same domain stays.
         let mut challenges = self.challenges.write();
-        if challenges
-            .get(&domain)
-            .is_some_and(|(own, _)| own == challenge.token())
-        {
-            challenges.remove(&domain);
-        }
+        challenges.retain(|_, (token, _)| token != challenge.token());
 
         Ok(())
     }
@@ -106,66 +95,35 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
-fn new_acceptor(challenges: Challenges<(String, Arc<CertifiedKey>)>) -> io::Result<TlsAcceptor> {
-    let mut config = ServerConfig::builder_with_provider(crate::crypto_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::other(e.to_string()))?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(Resolver(challenges)));
-    config.alpn_protocols = vec![ACME_TLS_1.to_vec()];
-
-    Ok(TlsAcceptor::from(Arc::new(config)))
-}
-
-async fn handler(socket: TcpStream, address: SocketAddr, acceptor: TlsAcceptor) {
-    let Ok(result) = time::timeout(HANDSHAKE_TIMEOUT, accept(&acceptor, socket)).await else {
-        // Dropping the timed-out future closes the connection.
-        debug!(%address, timeout = ?HANDSHAKE_TIMEOUT, "tls handshake timed out");
-        return;
-    };
-
-    if let Err(error) = result {
-        debug!(%address, %error, source = ?error.source(), "failed to perform tls handshake");
+/// The CA only looks at the certificate, so the connection is closed after the handshake.
+async fn handshake(acceptor: TlsAcceptor, stream: TcpStream) {
+    match acceptor.accept(stream).await {
+        Ok(mut stream) => drop(stream.shutdown().await),
+        Err(error) => debug!(%error, "a TLS handshake failed"),
     }
-}
-
-/// Perform the server side of a TLS-ALPN-01 handshake and immediately close the
-/// connection — the validator only needs to see the certificate.
-async fn accept(acceptor: &TlsAcceptor, socket: TcpStream) -> io::Result<()> {
-    let mut stream = acceptor.accept(socket).await?;
-
-    // Nothing to do once the handshake finishes; ignore shutdown errors
-    drop(stream.shutdown().await);
-
-    Ok(())
 }
 
 fn generate_certificate(
     challenge: &Challenge,
 ) -> Result<CertifiedKey, Box<dyn Error + Send + Sync>> {
-    let mut params = CertificateParams::default();
-    params
-        .subject_alt_names
-        .push(SanType::DnsName(Ia5String::try_from(challenge.domain())?));
-    params
-        .custom_extensions
-        .push(CustomExtension::new_acme_identifier(
-            &challenge.tls_alpn_digest(),
-        ));
+    let mut params = CertificateParams::new([challenge.domain().to_owned()])?;
+    let identifier = CustomExtension::new_acme_identifier(&challenge.tls_alpn_digest());
+    params.custom_extensions.push(identifier);
 
     let key_pair = KeyPair::generate()?;
     let certificate = params.self_signed(&key_pair)?;
     // Not `CertifiedKey::from_der`: its key check parses the certificate with
     // webpki, which rejects the critical acmeIdentifier extension.
-    let key = ring::sign::any_supported_type(&key_pair.into())?;
+    let key = crate::crypto_provider()
+        .key_provider
+        .load_private_key(key_pair.into())?;
 
     Ok(CertifiedKey::new(vec![certificate.into()], key))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ACME_TLS_1, Challenge, HANDSHAKE_TIMEOUT, Solver, SolverHandle, TlsAlpn01Solver};
-
+    use super::{ACME_TLS_1, Challenge, Solver, SolverHandle, TlsAlpn01Solver};
     use std::{io, net::SocketAddr, sync::Arc};
     use test_log::test;
     use tokio::net::{TcpListener, TcpStream};
@@ -273,11 +231,7 @@ mod tests {
         Ok(connection.peer_certificates().unwrap()[0].clone())
     }
 
-    fn assert_challenge_certificate(
-        certificate: &CertificateDer<'_>,
-        domain: &str,
-        key_authorization: &str,
-    ) {
+    fn assert_challenge_certificate(certificate: &CertificateDer<'_>, challenge: &Challenge) {
         let (_, certificate) = parse_x509_certificate(certificate).unwrap();
 
         let names = &certificate
@@ -286,7 +240,7 @@ mod tests {
             .unwrap()
             .value
             .general_names;
-        assert_eq!(names, &[GeneralName::DNSName(domain)]);
+        assert_eq!(names, &[GeneralName::DNSName(challenge.domain())]);
 
         let extension = certificate
             .get_extension_unique(&ACME_IDENTIFIER_OID)
@@ -295,27 +249,7 @@ mod tests {
         assert!(extension.critical);
 
         let (_, parsed) = parse_der(extension.value).unwrap();
-        let expected =
-            ::ring::digest::digest(&::ring::digest::SHA256, key_authorization.as_bytes());
-        assert_eq!(parsed.as_slice().unwrap(), expected.as_ref());
-    }
-
-    #[test(tokio::test(start_paused = true))]
-    async fn handshake_timeout_drops_a_silent_client() {
-        use tokio::{io::AsyncReadExt as _, time};
-
-        let (_solver, handle, addr) = solver().await;
-
-        // Paused time auto-advances once the runtime idles, so the wait costs no wall clock.
-        // A timeout of the test's own would race the listener's, so a server that never hangs
-        // up shows as a hanging test.
-        let started = time::Instant::now();
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream.read_to_end(&mut Vec::new()).await.unwrap();
-
-        assert!(started.elapsed() >= HANDSHAKE_TIMEOUT);
-
-        handle.stop().await;
+        assert_eq!(parsed.as_slice().unwrap(), challenge.tls_alpn_digest());
     }
 
     #[test(tokio::test)]
@@ -325,7 +259,7 @@ mod tests {
         solver.present(&challenge()).await.unwrap();
 
         let certificate = connect(addr, DOMAIN, true, true).await.unwrap();
-        assert_challenge_certificate(&certificate, DOMAIN, KEY_AUTHZ);
+        assert_challenge_certificate(&certificate, &challenge());
 
         solver.cleanup(&challenge()).await.unwrap();
         connect(addr, DOMAIN, true, true).await.unwrap_err();
@@ -343,7 +277,7 @@ mod tests {
 
         solver.cleanup(&stale).await.unwrap();
         let certificate = connect(addr, DOMAIN, true, true).await.unwrap();
-        assert_challenge_certificate(&certificate, DOMAIN, KEY_AUTHZ);
+        assert_challenge_certificate(&certificate, &challenge());
 
         solver.cleanup(&challenge()).await.unwrap();
         connect(addr, DOMAIN, true, true).await.unwrap_err();

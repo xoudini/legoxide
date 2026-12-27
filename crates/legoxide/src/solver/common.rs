@@ -1,12 +1,12 @@
 use parking_lot::RwLock;
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     task::JoinHandle,
     time,
 };
-use tracing::warn;
+use tracing::{Instrument as _, debug_span, warn};
 
 pub type Challenges<T> = Arc<RwLock<HashMap<String, T>>>;
 
@@ -15,6 +15,9 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// How many connections are served at once; later ones wait to be accepted. The listener is
 /// public, so its peers must not be able to use up the process's file descriptors.
 const MAX_CONNECTIONS: usize = 64;
+
+/// How long one of them may take. A CA is done within milliseconds.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A running solver listener; dropping the handle stops it.
 #[derive(Debug)]
@@ -38,7 +41,7 @@ impl Drop for SolverHandle {
 
 pub fn serve<H, F>(listener: TcpListener, handle_connection: H) -> SolverHandle
 where
-    H: Fn(TcpStream, SocketAddr) -> F + Send + 'static,
+    H: Fn(TcpStream) -> F + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
     SolverHandle(tokio::spawn(async move {
@@ -48,9 +51,10 @@ where
             let permit = Arc::clone(&connections).acquire_owned().await;
             match listener.accept().await {
                 Ok((stream, address)) => {
-                    let connection = handle_connection(stream, address);
+                    let connection =
+                        handle_connection(stream).instrument(debug_span!("connection", %address));
                     tokio::spawn(async move {
-                        connection.await;
+                        drop(time::timeout(CONNECTION_TIMEOUT, connection).await);
                         drop(permit);
                     });
                 }
@@ -68,8 +72,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CONNECTIONS, serve};
+    use super::{CONNECTION_TIMEOUT, MAX_CONNECTIONS, serve};
     use std::{
+        future,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -99,7 +104,7 @@ mod tests {
         let served = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&served);
         // Each connection is held until its client hangs up.
-        let _handle = serve(listener, move |mut stream, _| {
+        let _handle = serve(listener, move |mut stream| {
             count.fetch_add(1, Ordering::SeqCst);
             async move { drop(stream.read_u8().await) }
         });
@@ -115,12 +120,30 @@ mod tests {
         assert!(reaches(&served, MAX_CONNECTIONS + 1).await);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_takes_too_long_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _handle = serve(listener, |stream| async {
+            future::pending::<()>().await;
+            drop(stream);
+        });
+
+        // Paused time moves on by itself once nothing else is left to do.
+        let started = time::Instant::now();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let received = client.read_to_end(&mut Vec::new()).await.unwrap();
+
+        assert_eq!(received, 0);
+        assert!(started.elapsed() >= CONNECTION_TIMEOUT);
+    }
+
     #[tokio::test]
     async fn stop_frees_the_port() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
 
-        serve(listener, |_, _| async {}).stop().await;
+        serve(listener, |_| async {}).stop().await;
 
         TcpListener::bind(address).await.unwrap();
     }
@@ -130,7 +153,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
 
-        drop(serve(listener, |_, _| async {}));
+        drop(serve(listener, |_| async {}));
 
         time::timeout(Duration::from_secs(5), async {
             while TcpStream::connect(address).await.is_ok() {}

@@ -58,9 +58,9 @@
 //!
 //! # Crypto
 //!
-//! Everything runs on [ring](https://docs.rs/ring). It is handed to rustls explicitly, and no
-//! process-wide `CryptoProvider` is installed, but the crate does turn on rustls's `ring` feature.
-//! An application that also has `aws-lc-rs` on, which is rustls's default, must therefore
+//! Everything runs on [aws-lc-rs](https://docs.rs/aws-lc-rs), rustls's default. It is handed to
+//! rustls explicitly, and no process-wide `CryptoProvider` is installed. With two crypto libraries
+//! rustls uses neither by itself, so an application that has its `ring` feature on must
 //! [install a provider](https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default)
 //! before it builds a rustls configuration that names none.
 
@@ -77,12 +77,8 @@ pub(crate) const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("C
 
 /// The crypto of every TLS connection, handed to rustls explicitly so that nothing process-wide
 /// has to be installed.
-#[allow(
-    deprecated,
-    reason = "rustls deprecates ring for having no post-quantum key exchange"
-)]
 pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 pub use account::{

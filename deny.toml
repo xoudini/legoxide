@@ -1,6 +1,11 @@
 [advisories]
 ignore = []
 
+[bans]
+deny = [
+    { crate = "ring", reason = "a program with two crypto libraries has to tell rustls which to use" },
+]
+
 [licenses]
 allow = [
     "MIT",

@@ -8,12 +8,6 @@
 //! ```no_run
 #![doc = include_str!("../examples/dns-01.rs")]
 //! ```
-//!
-//! # Crypto
-//!
-//! dns-update brings `aws-lc-rs`, next to legoxide's ring. With both of them, a program has to
-//! [install a provider](https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default)
-//! before it builds a rustls configuration that names none.
 
 use dns_update::{DnsRecord, DnsRecordType, DnsUpdater};
 use legoxide::solver::{async_trait, dns::DnsProvider};

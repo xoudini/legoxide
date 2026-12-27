@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use aws_lc_rs::digest;
 use instant_acme::CertificateIdentifier;
 use rustls::pki_types::CertificateDer;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -106,7 +107,7 @@ impl X509Certificate {
     /// SHA-256 fingerprint as a hex string.
     #[must_use]
     pub fn digest_sha256(&self) -> String {
-        hex::encode(ring::digest::digest(&ring::digest::SHA256, &self.der))
+        hex::encode(digest::digest(&digest::SHA256, &self.der))
     }
 
     /// What [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html#section-4.1) knows it by.

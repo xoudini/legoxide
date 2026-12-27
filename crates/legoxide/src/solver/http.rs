@@ -8,7 +8,7 @@ use hyper::{
     Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use std::{convert::Infallible, error::Error, future, net::SocketAddr, time::Duration};
+use std::{convert::Infallible, error::Error, future, net::SocketAddr};
 use tokio::net::TcpListener;
 use tracing::debug;
 
@@ -35,34 +35,20 @@ impl Http01Solver {
         Ok(self.start_with_listener(TcpListener::bind(address).await?))
     }
 
-    /// How long a single connection may live. The listener is public, so a peer
-    /// that connects and then stalls must not hold a task and a file descriptor
-    /// indefinitely. An ACME validation request completes in milliseconds.
-    const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
-
     /// Start the solver in a separate task using the given listener
     pub fn start_with_listener(&self, listener: TcpListener) -> SolverHandle {
         let solver = self.clone();
 
-        serve(listener, move |stream, _| {
+        serve(listener, move |stream| {
             let solver = solver.clone();
             async move {
                 let service = service_fn(|request: Request<Incoming>| {
                     let response = solver.answer(request.uri().path());
                     future::ready(Ok::<_, Infallible>(response))
                 });
-                let connection =
-                    http1::Builder::new().serve_connection(TokioIo::new(stream), service);
-
-                match tokio::time::timeout(Self::CONNECTION_TIMEOUT, connection).await {
-                    // Connection errors are expected (client disconnect, etc.)
-                    Ok(result) => drop(result),
-                    // Dropping the timed-out future closes the connection.
-                    Err(_elapsed) => debug!(
-                        timeout = ?Self::CONNECTION_TIMEOUT,
-                        "connection timed out"
-                    ),
-                }
+                let http = http1::Builder::new();
+                // An error is the client's, such as hanging up early.
+                drop(http.serve_connection(TokioIo::new(stream), service).await);
             }
         })
     }
@@ -109,11 +95,7 @@ mod tests {
     use crate::http::Client;
     use http_body_util::Full;
     use hyper::Request;
-    use tokio::{
-        io::AsyncReadExt as _,
-        net::{TcpListener, TcpStream},
-        time::Instant,
-    };
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn a_challenge_is_answered_until_it_is_cleaned_up() {
@@ -140,20 +122,5 @@ mod tests {
         solver.cleanup(&challenge).await.unwrap();
 
         assert_eq!(get("/.well-known/acme-challenge/token").await.0, 404);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn connection_timeout_drops_a_silent_client() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let _handle = Http01Solver::new().start_with_listener(listener);
-
-        // Paused time moves on by itself once nothing else is left to do.
-        let started = Instant::now();
-        let mut stream = TcpStream::connect(address).await.unwrap();
-        let received = stream.read_to_end(&mut Vec::new()).await.unwrap();
-
-        assert_eq!(received, 0);
-        assert!(started.elapsed() >= Http01Solver::CONNECTION_TIMEOUT);
     }
 }

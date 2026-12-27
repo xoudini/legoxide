@@ -8,6 +8,7 @@
 //!
 //! Implement [`Solver`] for custom solvers.
 
+use aws_lc_rs::digest;
 use base64::engine::{Engine, general_purpose::URL_SAFE_NO_PAD as BASE64};
 use std::{error::Error, sync::Arc};
 
@@ -102,7 +103,7 @@ impl Challenge {
     /// What TLS-ALPN-01 puts in the certificate's `acmeIdentifier` extension.
     #[must_use]
     pub fn tls_alpn_digest(&self) -> [u8; 32] {
-        let digest = ring::digest::digest(&ring::digest::SHA256, self.key_authorization.as_bytes());
+        let digest = digest::digest(&digest::SHA256, self.key_authorization.as_bytes());
         let mut bytes = [0; 32];
         bytes.copy_from_slice(digest.as_ref());
         bytes

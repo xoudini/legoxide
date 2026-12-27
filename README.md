@@ -6,7 +6,8 @@ providers of [dns-update](https://github.com/stalwartlabs/dns-update) or one of 
 and TLS-ALPN-01 solvers, a trait for a solver of your own, external account bindings, certificate
 profiles, and renewal information (ARI). The protocol is
 [instant-acme](https://github.com/djc/instant-acme)'s. Crypto and TLS run on
-[ring](https://github.com/briansmith/ring) and rustls, with the system's trust store: no OpenSSL.
+[aws-lc-rs](https://github.com/aws/aws-lc-rs) and rustls, with the system's trust store. There is no
+OpenSSL to install.
 
 ## Status
 
@@ -19,12 +20,12 @@ certificate's key.
 
 ```toml
 [dependencies]
-legoxide = "0.2"
-legoxide-dns-update = "0.1"
+legoxide = "0.3"
+legoxide-dns-update = "0.3"
 ```
 
-The second crate has the DNS providers, and brings aws-lc-rs, which they use in place of ring. A
-provider of your own, HTTP-01 and TLS-ALPN-01 do without it.
+The second crate has the DNS providers. A provider of your own, HTTP-01 and TLS-ALPN-01 do without
+it.
 
 ## Example
 
@@ -60,7 +61,7 @@ TLS-ALPN-01 solvers remain:
 
 ```toml
 [dependencies]
-legoxide = { version = "0.2", default-features = false }
+legoxide = { version = "0.3", default-features = false }
 ```
 
 ## Testing
