@@ -20,8 +20,8 @@ certificate's key.
 
 ```toml
 [dependencies]
-legoxide = "0.4"
-legoxide-dns-update = "0.4"
+legoxide = "0.5"
+legoxide-dns-update = "0.5"
 ```
 
 The second crate has the DNS providers. A provider of your own, HTTP-01 and TLS-ALPN-01 do without
@@ -68,7 +68,7 @@ TLS-ALPN-01 solvers remain:
 
 ```toml
 [dependencies]
-legoxide = { version = "0.4", default-features = false }
+legoxide = { version = "0.5", default-features = false }
 ```
 
 ## Testing
