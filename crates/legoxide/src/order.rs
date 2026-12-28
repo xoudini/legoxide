@@ -336,6 +336,7 @@ mod tests {
         error::TransportError,
         solver::{Challenge, ChallengeType, Solver},
     };
+    use ::time::{OffsetDateTime, format_description::well_known::Rfc3339};
     use base64::engine::{Engine, general_purpose::URL_SAFE_NO_PAD as BASE64};
     use bytes::Bytes;
     use http::{Request, Response};
@@ -348,7 +349,7 @@ mod tests {
         fs, io,
         pin::Pin,
         sync::Arc,
-        time::{Duration, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
     use tokio::{sync::Notify, time};
     use x509_parser::prelude::{
@@ -357,6 +358,8 @@ mod tests {
 
     /// What the solvers were called for and what the CA was asked, in order.
     type Log = Arc<Mutex<Vec<String>>>;
+
+    const DAY: Duration = Duration::from_secs(86_400);
 
     const REFUSED: &str =
         r#"{"type":"urn:ietf:params:acme:error:unauthorized","detail":"refused"}"#;
@@ -1058,7 +1061,6 @@ mod tests {
 
     #[tokio::test]
     async fn renewal_information_is_the_window_and_when_to_ask_again() {
-        const DAY: Duration = Duration::from_secs(86_400);
         let (start, end) = ("1970-01-02T00:00:00Z", "1970-01-03T01:00:00+01:00");
         let renewal_info = async |renewal| {
             let ca = State {
@@ -1085,6 +1087,55 @@ mod tests {
         assert!(renewal_info(None).await.unwrap().is_none());
         let backwards = renewal_info(Some([end, start, "21600"])).await.unwrap_err();
         assert!(matches!(backwards, Error::Protocol(_)), "{backwards:?}");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_is_due_when_the_ca_says_so_or_by_its_age() {
+        let now = SystemTime::now();
+        // Valid for 90 days.
+        let certificate = |age: u32| {
+            let mut params = rcgen::CertificateParams::default();
+            params.use_authority_key_identifier_extension = true;
+            params.not_before = (now - age * DAY).into();
+            params.not_after = params.not_before + 90 * DAY;
+            let key = rcgen::KeyPair::generate().unwrap();
+            let certificate = params.self_signed(&key).unwrap();
+            X509Certificate::from_der(certificate.der()).unwrap()
+        };
+        let time = |time: SystemTime| &*OffsetDateTime::from(time).format(&Rfc3339).unwrap().leak();
+        let due = async |window: Option<[_; 2]>, certificate: &_| {
+            let ca = State {
+                renewal: window.map(|[start, end]| [time(start), time(end), "60"]),
+                ..State::default()
+            };
+            account(ca).await.0.should_renew(certificate).await
+        };
+        let hour = DAY / 24;
+        let later = Some([now + 7 * hour, now + 8 * hour]);
+
+        assert!(due(Some([now - 2 * hour, now - hour]), &certificate(1)).await);
+        assert!(!due(later, &certificate(89)).await);
+        // Asked again in six hours, it would be too late.
+        assert!(due(Some([now + hour, now + 5 * hour]), &certificate(1)).await);
+
+        // Without a window, or one that makes sense, after two thirds of its lifetime.
+        for window in [None, Some([now, now - DAY])] {
+            assert!(!due(window, &certificate(59)).await);
+            assert!(due(window, &certificate(61)).await);
+        }
+
+        // The CA is not asked about a certificate that has expired.
+        assert!(due(later, &certificate(91)).await);
+
+        // At a random time while the window is open, but at the same one whenever asked.
+        let open = Some([now - 30 * DAY, now + 30 * DAY]);
+        let mut answers = Vec::new();
+        for _ in 0..64 {
+            let certificate = certificate(1);
+            answers.push(due(open, &certificate).await);
+            assert_eq!(due(open, &certificate).await, answers[answers.len() - 1]);
+        }
+        assert!(answers.contains(&true) && answers.contains(&false));
     }
 
     #[tokio::test(start_paused = true)]

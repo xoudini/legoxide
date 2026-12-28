@@ -43,8 +43,8 @@ let certificate = account
     .obtain()
     .await?;
 
-fs::write("cert.pem", certificate.fullchain_to_pem())?;
 certificate.private_key().save("key.pem")?;
+fs::write("cert.pem", certificate.fullchain_to_pem())?;
 ```
 
 This runs on tokio. `DnsUpdater` has a constructor for each of its providers, and any type that
@@ -53,6 +53,13 @@ issues untrusted certificates: use `LETS_ENCRYPT_PRODUCTION_URL`, with a key fil
 real ones. There are complete programs for
 [DNS-01](https://github.com/xoudini/legoxide/tree/master/crates/legoxide-dns-update/examples) and for
 [HTTP-01 and TLS-ALPN-01](https://github.com/xoudini/legoxide/tree/master/crates/legoxide/examples).
+
+## Renewal
+
+Ask `account.should_renew(&certificate)` every six hours, from a program that cron runs for
+example. The CA decides (ARI), or the certificate's age if the CA does not say. The order for the
+next certificate names the old one with `replaces`, which can exempt it from the CA's rate limits.
+The program for DNS-01 above does all of this.
 
 ## Features
 

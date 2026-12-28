@@ -3,6 +3,7 @@ use crate::{
     error::{Error, Result},
     http::{self, Client},
 };
+use aws_lc_rs::digest::{SHA256, digest};
 use base64::engine::{Engine, general_purpose::URL_SAFE_NO_PAD as BASE64};
 use instant_acme::{ExternalAccountKey, Key, NewAccount, RevocationRequest};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -13,7 +14,7 @@ use std::{
     path::Path,
     time::{Duration, SystemTime},
 };
-use tracing::instrument;
+use tracing::{instrument, warn};
 use zeroize::Zeroizing;
 
 /// The Let's Encrypt production ACMEv2 API
@@ -228,6 +229,40 @@ impl Account {
             // The limits that the RFC suggests.
             retry_after: retry_after.clamp(Duration::from_secs(60), Duration::from_secs(86_400)),
         }))
+    }
+
+    /// Whether to replace `certificate` now. Its time is a random one in the window that the CA
+    /// wants it renewed in, or two thirds into its lifetime if the CA does not say.
+    ///
+    /// Ask every six hours: a time that comes before the next question counts as now, and the CA
+    /// can move the window, to the past if it has to revoke the certificate. Name the certificate
+    /// in the order for the next one with [`Order::replaces`].
+    #[instrument(skip_all, fields(certificate = %certificate.digest_sha256()))]
+    pub async fn should_renew(&self, certificate: &X509Certificate) -> bool {
+        let now = SystemTime::now();
+        let expiry = certificate.not_after();
+        // The CA is not to be asked about a certificate that has expired.
+        if expiry <= now {
+            return true;
+        }
+
+        let time = match self.renewal_info(certificate).await {
+            Ok(Some(RenewalInfo { window, .. })) => {
+                let length = window.end.duration_since(window.start).unwrap_or_default();
+                // As good as random, and the same each time: what is due stays due.
+                let share = digest(&SHA256, certificate.to_der()).as_ref()[0];
+                window.start + length * share.into() / 256
+            }
+            unknown => {
+                if let Err(error) = unknown {
+                    warn!(%error, "no renewal information, so the certificate's age decides");
+                }
+                let lifetime = expiry.duration_since(certificate.not_before());
+                expiry - lifetime.unwrap_or_default() / 3
+            }
+        };
+
+        time <= now + Duration::from_secs(6 * 60 * 60)
     }
 
     /// Revokes a certificate that this account obtained, optionally giving the reason.

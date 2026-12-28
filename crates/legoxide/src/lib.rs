@@ -33,13 +33,19 @@
 //!         .solver(solver)
 //!         .obtain()
 //!         .await?;
-//!     std::fs::write("cert.pem", certificate.fullchain_to_pem())?;
 //!     certificate.private_key().save("key.pem")?;
+//!     std::fs::write("cert.pem", certificate.fullchain_to_pem())?;
 //!
 //!     Ok(())
 //! }
 //! # }
 //! ```
+//!
+//! # Renewal
+//!
+//! Ask [`Account::should_renew`] every six hours whether a certificate is due, and name it in
+//! the order for the next one with [`Order::replaces`]. The example of
+//! [`legoxide-dns-update`](https://docs.rs/legoxide-dns-update) is a program that does so.
 //!
 //! # Platforms
 //!

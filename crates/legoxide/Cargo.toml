@@ -52,6 +52,7 @@ zeroize = "1.7"
 [dev-dependencies]
 anyhow = "1"
 test-log = { version = "0.2.10", default-features = false, features = ["trace"] }
+time = { version = "0.3.35", features = ["formatting"] }
 tokio = { version = "1.36", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

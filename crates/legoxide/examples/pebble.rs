@@ -44,8 +44,8 @@ async fn main() -> anyhow::Result<()> {
         .solver(ChallTestSrvSolver(challtestsrv_url))
         .obtain()
         .await?;
-    fs::write("cert.pem", certificate.fullchain_to_pem())?;
     certificate.private_key().save("key.pem")?;
+    fs::write("cert.pem", certificate.fullchain_to_pem())?;
 
     let validity = certificate
         .x509()
