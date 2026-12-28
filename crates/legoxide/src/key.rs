@@ -60,13 +60,18 @@ impl PrivateKey {
 
     /// Whether a new key file could be put at `path`, for a caller who cannot afford to find
     /// out afterwards: nothing is there, not even a link to nothing, and its directory takes a
-    /// file.
+    /// key under that name.
     pub(crate) fn check_new(path: &Path) -> io::Result<()> {
         if path.is_symlink() {
             let dangling = "the key file is a link to a file that is not there";
             return Err(io::Error::new(io::ErrorKind::NotFound, dangling));
         }
-        NamedTempFile::new_in(directory(path)).map(drop)
+
+        // Tried out in a directory that removes itself.
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let trial = tempfile::tempdir_in(directory(path))?;
+        let key = Self::generate_ec_p256().map_err(io::Error::other)?;
+        key.save_new(&trial.path().join(name))
     }
 
     /// The key in a file next to `path`, to be moved into place. It is on disk by then: a file
@@ -304,13 +309,18 @@ Ax1Ajanh2TUP8cWIhxv/uUpFAI8OQ+1xI+P37F/BFg==
     #[test]
     fn a_place_that_cannot_take_a_new_key_file_is_found_out() {
         let directory = tempdir().unwrap();
-        let path = |name| directory.path().join(name);
+        let path = |name: &str| directory.path().join(name);
 
         PrivateKey::check_new(&path("key.pem")).unwrap();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
 
         let missing = PrivateKey::check_new(&path("missing/key.pem"));
         assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        // Here a file can be made, but not under the name that it is to have.
+        assert!(PrivateKey::check_new(Path::new("")).is_err());
+        assert!(PrivateKey::check_new(&path(&"long".repeat(64))).is_err());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
 
         symlink(path("nothing"), path("link.pem")).unwrap();
         let dangling = PrivateKey::check_new(&path("link.pem")).unwrap_err();
