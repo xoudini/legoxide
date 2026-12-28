@@ -26,7 +26,6 @@ async fn obtain_a_name_with_its_wildcard() {
     let order = account.order(["adapter.test", "*.adapter.test"]);
     let certificate = order.solver(solver).obtain().await.unwrap();
 
-    let mut names = certificate.x509().subject_alt_names().to_vec();
-    names.sort_unstable();
+    let names = common::names(&certificate);
     assert_eq!(names, ["*.adapter.test", "adapter.test"]);
 }

@@ -17,7 +17,7 @@ use legoxide::{
     Account, X509Certificate,
     solver::{Challenge, ChallengeType, Solver},
 };
-use serde::Serialize;
+use serde_json::{Value, json};
 use std::{error::Error, fs, time::SystemTime};
 
 const DOMAIN: &str = "example.test";
@@ -64,13 +64,9 @@ async fn main() -> anyhow::Result<()> {
 struct ChallTestSrvSolver(String);
 
 impl ChallTestSrvSolver {
-    async fn post(
-        &self,
-        path: &str,
-        body: &Http01Request<'_>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    async fn post(&self, path: &str, body: Value) -> Result<(), Box<dyn Error + Send + Sync>> {
         let request = Request::post(format!("{}{path}", self.0))
-            .body(Full::<Bytes>::from(serde_json::to_vec(body)?))?;
+            .body(Full::<Bytes>::from(body.to_string()))?;
         let client = Client::builder(TokioExecutor::new()).build_http();
         let response = client.request(request).await?;
         if !response.status().is_success() {
@@ -88,26 +84,14 @@ impl Solver for ChallTestSrvSolver {
     }
 
     async fn present(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let request = Http01Request {
-            token: challenge.token(),
-            content: Some(challenge.key_authorization()),
-        };
-        self.post("/add-http01", &request).await
+        let (token, content) = (challenge.token(), challenge.key_authorization());
+        let body = json!({ "token": token, "content": content });
+        self.post("/add-http01", body).await
     }
 
     // `cleanup` runs whether or not `present` succeeded, so it must tolerate an unknown token.
     async fn cleanup(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let request = Http01Request {
-            token: challenge.token(),
-            content: None,
-        };
-        self.post("/del-http01", &request).await
+        let body = json!({ "token": challenge.token() });
+        self.post("/del-http01", body).await
     }
-}
-
-#[derive(Serialize)]
-struct Http01Request<'s> {
-    token: &'s str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<&'s str>,
 }

@@ -332,7 +332,7 @@ const fn challenge_type(type_: &instant_acme::ChallengeType) -> ChallengeType {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Account, Error, ErrorType, PrivateKey, X509Certificate,
+        Account, Error, ErrorType, PrivateKey, RevocationReason, X509Certificate,
         error::TransportError,
         solver::{Challenge, ChallengeType, Solver},
     };
@@ -484,6 +484,7 @@ mod tests {
                         "newAccount": "https://ca.test/account",
                         "newOrder": "https://ca.test/order",
                         "renewalInfo": self.renewal.map(|_| "https://ca.test/renewal"),
+                        "revokeCert": "https://ca.test/revoke",
                     });
                     (200, directory.to_string())
                 }
@@ -498,6 +499,11 @@ mod tests {
                         .push(format!("refuse to replace {}", payload["replaces"]));
                     let problem = r#"{"type":"urn:ietf:params:acme:error:alreadyReplaced"}"#;
                     (409, problem.to_owned())
+                }
+                ["revoke"] => {
+                    let reason = &payload["reason"];
+                    self.log.lock().push(format!("revoke for {reason}"));
+                    (200, String::new())
                 }
                 ["nonce" | "account"] => (200, "{}".to_owned()),
                 // Created with a payload, and asked for without one.
@@ -690,12 +696,13 @@ mod tests {
             Ok(())
         }
 
+        /// Always fails, which no order may fail for.
         async fn cleanup(
             &self,
             challenge: &Challenge,
         ) -> Result<(), Box<dyn StdError + Send + Sync>> {
             self.log.lock().push(format!("cleanup {}", name(challenge)));
-            Ok(())
+            Err("cannot clean up".into())
         }
     }
 
@@ -1161,6 +1168,17 @@ mod tests {
 
             assert_eq!(log.lock()[0], first);
         }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_is_revoked_for_the_given_reason() {
+        let (account, log) = account_with(Vec::new()).await;
+
+        for reason in [Some(RevocationReason::KeyCompromise), None] {
+            account.revoke(&certificate(), reason).await.unwrap();
+        }
+
+        assert_eq!(*log.lock(), ["revoke for 1", "revoke for null"]);
     }
 
     #[tokio::test]

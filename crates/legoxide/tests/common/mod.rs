@@ -1,36 +1,34 @@
-//! Shared test fixtures for the legoxide integration test binary.
+//! What the tests of both crates need to talk to the local Pebble.
 
-use legoxide::{Account, AccountBuilder, X509Certificate};
-use std::sync::LazyLock;
+use legoxide::{Account, AccountBuilder, Certificate, X509Certificate};
+use std::{env, fs, sync::LazyLock};
 
-/// The pebble test server URL.
-pub static PEBBLE_URL: LazyLock<String> = LazyLock::new(|| {
-    std::env::var("PEBBLE_URL").unwrap_or_else(|_| "https://localhost:14000/dir".to_string())
+static PEBBLE_URL: LazyLock<String> = LazyLock::new(|| {
+    env::var("PEBBLE_URL").unwrap_or_else(|_| "https://localhost:14000/dir".to_owned())
 });
 
-/// The challenge test server base URL.
 pub static CHALLTESTSRV_URL: LazyLock<String> = LazyLock::new(|| {
-    std::env::var("CHALLTESTSRV_URL").unwrap_or_else(|_| "http://localhost:8055".to_string())
+    env::var("CHALLTESTSRV_URL").unwrap_or_else(|_| "http://localhost:8055".to_owned())
 });
 
-/// The IP address that Pebble uses to reach the challenge server (internal Docker network).
-pub const CHALLENGE_SERVER_IP: &str = "10.30.50.3";
-
-/// A builder for an account at the local Pebble, whose certificate comes from Pebble's test CA.
+/// Trusts Pebble, whose own certificate comes from a test CA.
 pub fn builder() -> AccountBuilder {
-    let pem = std::fs::read("../../pebble/data/pebble.minica.pem").expect("read Pebble's root");
-    let roots = X509Certificate::from_pem_chain(&pem).expect("parse Pebble's root");
+    let pem = fs::read("../../pebble/data/pebble.minica.pem").unwrap();
+    let roots = X509Certificate::from_pem_chain(&pem).unwrap();
 
     Account::builder(&*PEBBLE_URL)
         .root_certificates(roots)
         .terms_of_service_agreed(true)
 }
 
-/// Create a new account on the server.
+/// A new account.
 pub async fn account() -> Account {
-    builder()
-        .contacts(["mailto:test@user.com"])
-        .create()
-        .await
-        .expect("create account")
+    builder().create().await.unwrap()
+}
+
+/// The names of a certificate, sorted, because the CA puts them in an order of its own.
+pub fn names(certificate: &Certificate) -> Vec<String> {
+    let mut names = certificate.x509().subject_alt_names().to_vec();
+    names.sort_unstable();
+    names
 }
