@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use aws_lc_rs::digest;
 use instant_acme::CertificateIdentifier;
 use rustls::pki_types::CertificateDer;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 use x509_parser::prelude::GeneralName;
 
 /// An X.509 certificate, parsed when it is made.
@@ -39,16 +39,6 @@ impl X509Certificate {
             _ => None,
         })
         .collect();
-        // Counted from 1970, which a certificate may start before.
-        let time = |seconds: i64| {
-            let from_1970 = Duration::from_secs(seconds.unsigned_abs());
-            let time = if seconds < 0 {
-                UNIX_EPOCH.checked_sub(from_1970)
-            } else {
-                UNIX_EPOCH.checked_add(from_1970)
-            };
-            time.ok_or_else(|| invalid("the validity is out of range".into()))
-        };
         let validity = certificate.validity();
 
         Ok(Self {
@@ -56,8 +46,8 @@ impl X509Certificate {
             subject_common_name: common_name(certificate.subject()),
             issuer_common_name: common_name(certificate.issuer()),
             subject_alt_names,
-            not_before: time(validity.not_before.timestamp())?,
-            not_after: time(validity.not_after.timestamp())?,
+            not_before: validity.not_before.to_datetime().into(),
+            not_after: validity.not_after.to_datetime().into(),
         })
     }
 
@@ -132,6 +122,7 @@ impl X509Certificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
 
     /// A committed two-certificate chain: a leaf for `example.com` /
     /// `www.example.com` followed by the self-signed CA that issued it.

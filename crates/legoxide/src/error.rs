@@ -90,11 +90,7 @@ impl Display for Error {
             } => {
                 write!(f, "the {type_:?} challenge for {name} failed")?;
                 if let Some(problem) = problem {
-                    let detail = problem
-                        .detail
-                        .as_deref()
-                        .unwrap_or_else(|| problem.type_.description());
-                    write!(f, ": {} — {detail}", problem.type_.code())?;
+                    write!(f, ": {problem}")?;
                 }
                 Ok(())
             }
@@ -534,7 +530,7 @@ mod tests {
         assert_eq!(
             failed.to_string(),
             "the Http01 challenge for example.com failed: \
-             urn:ietf:params:acme:error:rejectedIdentifier — identifier is blocked"
+             urn:ietf:params:acme:error:rejectedIdentifier: identifier is blocked (status 400)"
         );
         assert_eq!(
             unsolvable.to_string(),
