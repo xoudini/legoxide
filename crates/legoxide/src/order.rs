@@ -13,8 +13,9 @@ use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time};
 use tracing::{Instrument as _, Span, info, instrument, warn};
 
-/// How long the CA gets to validate the challenges, and then again to issue the certificate.
-const PATIENCE: Duration = Duration::from_secs(120);
+/// How long the CA gets to validate the challenges, and then again to issue the certificate: enough
+/// for several polls, even when it wants them a minute apart.
+const PATIENCE: Duration = Duration::from_secs(300);
 
 /// Asks once a second, unless the CA says when to ask again.
 const POLLING: RetryPolicy = RetryPolicy::new()
@@ -119,11 +120,8 @@ impl<'a> Order<'a> {
         let mut order = order.map_err(http::error)?;
 
         if let Err(error) = validate(&mut order, &self.solvers).await {
-            let refused = settle(&mut order).await;
-            // Of an order that the CA failed, the refused challenge is the reason. After any
-            // other failure a challenge may be refused only because it was cleaned up.
             return Err(match error {
-                Error::OrderFailed(_) => refused.unwrap_or(error),
+                Error::OrderFailed(_) => refused(&mut order).await.unwrap_or(error),
                 error => error,
             });
         }
@@ -263,51 +261,21 @@ async fn validate(order: &mut instant_acme::Order, solvers: &[Arc<dyn Solver>]) 
     validated
 }
 
-/// After a failed order: deactivates the authorizations that nothing was asked of, which would
-/// otherwise stay pending and count against the CA's limit, and returns the challenge the CA
-/// could not validate, if there is one.
-async fn settle(order: &mut instant_acme::Order) -> Option<Error> {
-    let mut refused = None;
-
+/// The challenge that the CA failed the order for, unless it does not say.
+async fn refused(order: &mut instant_acme::Order) -> Option<Error> {
     let mut authorizations = order.authorizations();
-    while let Some(authorization) = authorizations.next().await {
-        // One that cannot be read or deactivated does not keep the others from being settled.
-        let settled = async {
-            let mut authorization = authorization?;
-            let state = authorization.refresh().await?;
-            // An authorization whose challenge the CA is still validating settles on its own,
-            // and Pebble 2.10.1 deadlocks when it is deactivated instead.
-            let untouched = |c: &instant_acme::Challenge| c.status == ChallengeStatus::Pending;
-            match state.status {
-                AuthorizationStatus::Pending if state.challenges.iter().all(untouched) => {
-                    authorization.deactivate().await?;
-                }
-                AuthorizationStatus::Invalid if refused.is_none() => {
-                    let invalid =
-                        |c: &&instant_acme::Challenge| c.status == ChallengeStatus::Invalid;
-                    if let Some(challenge) = state.challenges.iter().find(invalid) {
-                        refused = Some(Error::ChallengeFailed {
-                            name: state.identifier().to_string(),
-                            type_: challenge_type(&challenge.r#type),
-                            problem: challenge.error.clone().map(http::problem).map(Box::new),
-                        });
-                    }
-                }
-                _ => {}
-            }
-            Ok::<_, instant_acme::Error>(())
-        };
-        if let Err(error) = settled.await {
-            let error = http::error(error);
-            warn!(%error, "could not settle an authorization");
-            // Without the CA, each of the others would only wait for its own timeout.
-            if matches!(error, Error::Transport(_)) {
-                break;
-            }
+    while let Some(Ok(authorization)) = authorizations.next().await {
+        let mut challenges = authorization.challenges.iter();
+        if let Some(challenge) = challenges.find(|c| c.status == ChallengeStatus::Invalid) {
+            return Some(Error::ChallengeFailed {
+                name: authorization.identifier().to_string(),
+                type_: challenge_type(&challenge.r#type),
+                problem: challenge.error.clone().map(http::problem).map(Box::new),
+            });
         }
     }
 
-    refused
+    None
 }
 
 /// An order the CA gave up on is a failed order, however the request that showed it ended.
@@ -333,7 +301,6 @@ const fn challenge_type(type_: &instant_acme::ChallengeType) -> ChallengeType {
 mod tests {
     use crate::{
         Account, Error, ErrorType, PrivateKey, RevocationReason, X509Certificate,
-        error::TransportError,
         solver::{Challenge, ChallengeType, Solver},
     };
     use ::time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -346,7 +313,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::{
         error::Error as StdError,
-        fs, io,
+        fs,
         pin::Pin,
         sync::Arc,
         time::{Duration, SystemTime, UNIX_EPOCH},
@@ -373,9 +340,6 @@ mod tests {
         /// The status once validation was asked for.
         outcome: &'static str,
         attempted: Option<String>,
-        unreadable: bool,
-        /// Whether asking for it gets no answer at all.
-        unreachable: bool,
     }
 
     fn pending(name: &'static str, offers: &'static [&'static str]) -> Authorization {
@@ -385,8 +349,6 @@ mod tests {
             status: "pending",
             outcome: "valid",
             attempted: None,
-            unreadable: false,
-            unreachable: false,
         }
     }
 
@@ -406,6 +368,8 @@ mod tests {
     struct State {
         authorizations: Vec<Authorization>,
         finalized: bool,
+        /// How often it is asked for the certificate before that is ready.
+        busy: usize,
         fault: Fault,
         /// The start and the end of every window, and how long the answer stands.
         renewal: Option<[&'static str; 3]>,
@@ -424,6 +388,7 @@ mod tests {
             let all_valid = status("valid").count() == self.authorizations.len();
             let (status, error) = match (self.finalized, &self.fault) {
                 (true, Fault::RejectsTheCsr) => ("invalid", serde_json::from_str(REFUSED).unwrap()),
+                (true, _) if self.busy > 0 => ("processing", Value::Null),
                 (true, _) => ("valid", Value::Null),
                 _ if status("invalid").count() > 0 => ("invalid", Value::Null),
                 _ if all_valid => ("ready", Value::Null),
@@ -511,26 +476,16 @@ mod tests {
                     let problem = r#"{"type":"urn:ietf:params:acme:error:rateLimited"}"#;
                     (429, problem.to_owned())
                 }
-                ["order"] => self.order(),
-                ["authorization", index] => {
-                    let index: usize = index.parse().unwrap();
-                    if self.authorizations[index].unreachable {
-                        let name = self.authorizations[index].name;
-                        self.log.lock().push(format!("unreachable {name}"));
-                        return (0, String::new());
+                ["order"] => {
+                    let order = self.order();
+                    if self.finalized {
+                        self.busy = self.busy.saturating_sub(1);
                     }
-                    if self.authorizations[index].unreadable {
-                        let problem = r#"{"type":"urn:ietf:params:acme:error:serverInternal"}"#;
-                        return (500, problem.to_owned());
-                    }
-                    if payload["status"] == "deactivated" {
-                        let authorization = &mut self.authorizations[index];
-                        authorization.status = "deactivated";
-                        self.log
-                            .lock()
-                            .push(format!("deactivate {}", authorization.name));
-                    }
-                    self.authorization(index)
+                    order
+                }
+                // Read, and never changed.
+                ["authorization", index] if payload.is_null() => {
+                    self.authorization(index.parse().unwrap())
                 }
                 ["challenge", index, type_] => {
                     let authorization = &mut self.authorizations[index.parse::<usize>().unwrap()];
@@ -595,11 +550,6 @@ mod tests {
 
                 let (status, body) = ca.0.lock().answer(parts.uri.path(), &payload);
                 let [.., retry_after] = ca.0.lock().renewal.unwrap_or_default();
-                if status == 0 {
-                    let unreachable = io::Error::from(io::ErrorKind::ConnectionRefused);
-                    let unreachable = Error::from(TransportError::new(&unreachable, true));
-                    return Err(instant_acme::Error::Other(Box::new(unreachable)));
-                }
                 let response = Response::builder()
                     .status(status)
                     .header("replay-nonce", "nonce")
@@ -812,31 +762,7 @@ mod tests {
             ),
             "{error:?}"
         );
-        assert_eq!(*log.lock(), ["deactivate a.test", "deactivate *.a.test"]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_authorization_that_cannot_be_read_does_not_keep_the_others_from_being_settled() {
-        let unreadable = Authorization {
-            unreadable: true,
-            ..pending("b.test", &["http-01"])
-        };
-        let authorizations = vec![
-            pending("a.test", &["http-01"]),
-            unreadable,
-            pending("c.test", &["http-01"]),
-        ];
-        let (account, log) = account_with(authorizations).await;
-
-        let order = account.order(["a.test", "b.test", "c.test"]);
-        let error = order.solver(recorder(Http01, &log)).obtain().await;
-
-        let error = error.unwrap_err();
-        assert!(
-            matches!(error, Error::Server(ref e) if e.type_ == ErrorType::ServerInternal),
-            "{error:?}"
-        );
-        assert_eq!(*log.lock(), ["deactivate a.test", "deactivate c.test"]);
+        assert_eq!(*log.lock(), [""; 0]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -883,35 +809,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn settling_ends_when_the_ca_cannot_be_reached() {
-        let unreachable = |name| Authorization {
-            unreachable: true,
-            ..pending(name, &["http-01"])
-        };
-        let authorizations = vec![
-            pending("a.test", &["http-01"]),
-            unreachable("b.test"),
-            unreachable("c.test"),
-        ];
-        let (account, log) = account_with(authorizations).await;
-
-        let order = account.order(["a.test", "b.test", "c.test"]);
-        let error = order.solver(recorder(Http01, &log)).obtain().await;
-
-        let error = error.unwrap_err();
-        assert!(matches!(error, Error::Transport(_)), "{error:?}");
-        // The order's own attempt, then one more on the way out, and none for the third name.
-        assert_eq!(
-            *log.lock(),
-            [
-                "unreachable b.test",
-                "deactivate a.test",
-                "unreachable b.test"
-            ]
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_failed_present_fails_the_order_after_everything_is_cleaned_up() {
         // The third name's challenge was refused before, which is not why this order fails.
         let refused = Authorization {
@@ -948,8 +845,6 @@ mod tests {
                 "present b.test Http01",
                 "cleanup a.test",
                 "cleanup b.test",
-                "deactivate a.test",
-                "deactivate b.test",
             ]
         );
     }
@@ -1006,6 +901,20 @@ mod tests {
             *log.lock(),
             ["present a.test Http01", "validate a.test", "cleanup a.test",]
         );
+    }
+
+    /// With the longest wait that the HTTP client lets a CA ask for.
+    #[tokio::test(start_paused = true)]
+    async fn a_ca_that_takes_minutes_to_issue_gets_them() {
+        let ca = State {
+            busy: 3,
+            renewal: Some(["", "", "60"]),
+            ..state(Fault::None)
+        };
+        let (account, log) = account(ca).await;
+
+        let order = account.order(["a.test"]).solver(recorder(Http01, &log));
+        order.obtain().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
