@@ -23,7 +23,7 @@ impl PrivateKey {
     /// Generate a new ECDSA P-256 key pair.
     pub fn generate_ec_p256() -> Result<Self> {
         let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-            .map_err(|e| Error::Crypto(e.to_string().into()))?;
+            .map_err(|e| Error::Crypto(e.to_string()))?;
         Ok(Self(Zeroizing::new(key_pair)))
     }
 
@@ -88,14 +88,13 @@ impl PrivateKey {
     /// SEC1 (`BEGIN EC PRIVATE KEY`) and PKCS#1 (`BEGIN RSA PRIVATE KEY`) are not supported.
     pub fn from_pem(pem_bytes: &[u8]) -> Result<Self> {
         let pem_block =
-            pem::parse(pem_bytes).map_err(|e| Error::Crypto(format!("invalid PEM: {e}").into()))?;
+            pem::parse(pem_bytes).map_err(|e| Error::Crypto(format!("invalid PEM: {e}")))?;
         let tag = pem_block.tag();
         if tag != "PRIVATE KEY" {
-            let unsupported = format!(
+            return Err(Error::Crypto(format!(
                 "expected a PKCS#8 key (`BEGIN PRIVATE KEY`), not `BEGIN {tag}`. \
                  Another private key can be converted: openssl pkey -in key.pem -out pkcs8.pem"
-            );
-            return Err(Error::Crypto(unsupported.into()));
+            )));
         }
 
         Self::from_der(&Zeroizing::new(pem_block.into_contents()))
@@ -142,7 +141,7 @@ impl PrivateKey {
     /// A CSR for `names`, as DER. The names go only in the SAN extension, which is all RFC 8555
     /// §7.4 requires: a Common Name cannot hold a name longer than 64 characters.
     pub(crate) fn csr(&self, names: &[String]) -> Result<Vec<u8>> {
-        let crypto = |e: rcgen::Error| Error::Crypto(e.to_string().into());
+        let crypto = |e: rcgen::Error| Error::Crypto(e.to_string());
 
         let mut params = CertificateParams::new(names.to_vec()).map_err(crypto)?;
         // Drop rcgen's placeholder Common Name.

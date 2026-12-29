@@ -21,9 +21,9 @@ pub enum Error {
         body: String,
     },
     /// No answer: the connection, TLS, a timeout
-    Transport(TransportError),
+    Transport(String),
     /// An answer that cannot be used: a missing header, a body that does not parse
-    Protocol(Box<dyn StdError + Send + Sync>),
+    Protocol(String),
     /// Validation or issuance did not finish in time
     Timeout,
     /// An order needs at least one name
@@ -54,7 +54,7 @@ pub enum Error {
     /// The order failed for a reason that is not one challenge
     OrderFailed(Option<Box<Problem>>),
     /// A key or a certificate that cannot be read or used
-    Crypto(Box<dyn StdError + Send + Sync>),
+    Crypto(String),
     /// Account keys are ECDSA P-256; certificate keys are ECDSA P-256, P-384 or RSA
     UnsupportedKeyType,
     /// The external account binding HMAC is not Base64 URL-encoded without padding
@@ -115,65 +115,12 @@ impl StdError for Error {
     /// The first cause that [`Display`] does not already print.
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Protocol(e) | Self::Crypto(e) | Self::Solver { source: e, .. } => e.source(),
+            Self::Solver { source, .. } => source.source(),
             Self::Io(e) => e.source(),
             _ => None,
         }
     }
 }
-
-impl From<TransportError> for Error {
-    fn from(err: TransportError) -> Self {
-        Self::Transport(err)
-    }
-}
-
-/// A request that got no answer.
-#[derive(Debug)]
-pub struct TransportError {
-    timeout: bool,
-    connect: bool,
-    message: String,
-}
-
-impl TransportError {
-    /// Keeps `error` and its causes as text only, so that no other crate's error type is
-    /// exposed. `connect` says whether it was the connection that failed.
-    pub(crate) fn new(error: &(dyn StdError + 'static), connect: bool) -> Self {
-        let chain: Vec<_> = std::iter::successors(Some(error), |error| (*error).source()).collect();
-        let timed_out = |error: &&(dyn StdError + 'static)| {
-            let io = error.downcast_ref::<io::Error>();
-            io.is_some_and(|io| io.kind() == io::ErrorKind::TimedOut)
-        };
-        let messages: Vec<_> = chain.iter().map(ToString::to_string).collect();
-
-        Self {
-            timeout: chain.iter().any(timed_out),
-            connect,
-            message: messages.join(": "),
-        }
-    }
-
-    /// Whether the request, or connecting for it, ran out of time.
-    #[must_use]
-    pub const fn is_timeout(&self) -> bool {
-        self.timeout
-    }
-
-    /// Whether no connection could be made, so that nothing was sent.
-    #[must_use]
-    pub const fn is_connect(&self) -> bool {
-        self.connect
-    }
-}
-
-impl Display for TransportError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl StdError for TransportError {}
 
 /// Reasons a certificate could be revoked for, from [RFC 5280 Section 5.3.1](https://www.rfc-editor.org/rfc/rfc5280#section-5.3.1).
 #[derive(Clone, Copy, Debug)]
@@ -377,7 +324,7 @@ impl Display for SubProblem {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, ErrorType, Problem, SubProblem, TransportError};
+    use super::{Error, ErrorType, Problem, SubProblem};
     use crate::solver::ChallengeType;
     use std::{error::Error as StdError, fmt, io};
 
@@ -462,7 +409,6 @@ mod tests {
 
     #[test]
     fn a_cause_is_printed_or_returned_as_the_source_but_not_both() {
-        let transport = TransportError::new(&io::Error::other("the cause"), false);
         let printed = [
             Error::Server(Box::new(problem())),
             Error::OrderFailed(Some(Box::new(problem()))),
@@ -470,10 +416,10 @@ mod tests {
                 name: "example.com".to_owned(),
                 source: "the cause".into(),
             },
-            Error::Protocol("the cause".into()),
-            Error::Crypto("the cause".into()),
             Error::Io(io::Error::other("the cause")),
-            transport.into(),
+            Error::Transport("the cause".to_owned()),
+            Error::Protocol("the cause".to_owned()),
+            Error::Crypto("the cause".to_owned()),
         ];
         for error in printed {
             let message = error.to_string();
@@ -483,25 +429,6 @@ mod tests {
             );
             assert!(error.source().is_none(), "{message}");
         }
-    }
-
-    #[test]
-    fn a_connection_that_runs_out_of_time_is_both_a_timeout_and_a_failed_connection() {
-        let timed_out = Connect(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "deadline has elapsed",
-        ));
-        let refused = Connect(io::Error::from(io::ErrorKind::ConnectionRefused));
-
-        let timed_out = TransportError::new(&timed_out, true);
-        let refused = TransportError::new(&refused, true);
-
-        assert!(timed_out.is_timeout() && timed_out.is_connect());
-        assert_eq!(
-            timed_out.to_string(),
-            "tcp connect error: deadline has elapsed"
-        );
-        assert!(!refused.is_timeout() && refused.is_connect());
     }
 
     #[test]

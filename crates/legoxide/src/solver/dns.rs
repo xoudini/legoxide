@@ -142,7 +142,7 @@ impl Display for Dns01Error {
 /// provider needs no access to the domain's own zone. The CNAME of a wildcard is not followed: the
 /// record takes its place.
 ///
-/// To choose the provider at run time, box the solver: a `Box<dyn Solver>` is a [`Solver`] too.
+/// To choose the provider at run time, use an `Arc<dyn Solver>`: it is a [`Solver`] too.
 #[derive(Clone, Debug)]
 pub struct Dns01Solver<P> {
     provider: P,

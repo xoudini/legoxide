@@ -5,7 +5,7 @@
 // Optional: ACME_DIRECTORY_URL, defaulting to Let's Encrypt staging.
 //
 // The account key is kept in ./acme-account.pem, and the certificate and its key in ./cert.pem and
-// ./key.pem. All three belong to one CA, so run this in another folder for another directory URL.
+// ./key.pem. All three belong to one domain and one CA: run this in another folder for another.
 use anyhow::Context as _;
 use legoxide::{Account, LETS_ENCRYPT_STAGING_URL, X509Certificate, solver::dns::Dns01Solver};
 use legoxide_dns_update::{DnsUpdate, dns_update::DnsUpdater};
@@ -27,7 +27,8 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     let mut order = account.order([format!("*.{domain}")]).solver(solver);
-    if fs::exists("cert.pem")? {
+    // An empty file, which a power loss can leave, counts as none.
+    if fs::exists("cert.pem")? && fs::metadata("cert.pem")?.len() > 0 {
         let chain = X509Certificate::from_pem_chain(&fs::read("cert.pem")?)?;
         let current = chain.first().context("cert.pem holds no certificate")?;
         if !account.should_renew(current).await {
@@ -38,8 +39,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let certificate = order.obtain().await?;
-    // cert.pem is replaced last, and by a whole file: if this fails before, the old one is still due
-    // the next time.
+    // cert.pem is replaced last, and by a whole file: if this fails before, the old one is still
+    // due the next time.
     fs::write("cert.pem.new", certificate.fullchain_to_pem())?;
     certificate.private_key().save("key.pem")?;
     fs::rename("cert.pem.new", "cert.pem")?;

@@ -91,7 +91,7 @@ pub use account::{
     Account, AccountBuilder, LETS_ENCRYPT_PRODUCTION_URL, LETS_ENCRYPT_STAGING_URL, RenewalInfo,
 };
 pub use certificate::Certificate;
-pub use error::{Error, ErrorType, Problem, RevocationReason, SubProblem, TransportError};
+pub use error::{Error, ErrorType, Problem, RevocationReason, SubProblem};
 pub use key::PrivateKey;
 pub use order::Order;
 pub use x509::X509Certificate;

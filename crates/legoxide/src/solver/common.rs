@@ -2,8 +2,7 @@ use parking_lot::RwLock;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
-    task::JoinHandle,
+    task::JoinSet,
     time,
 };
 use tracing::{Instrument as _, debug_span, warn};
@@ -20,22 +19,15 @@ const MAX_CONNECTIONS: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A running solver listener; dropping the handle stops it.
+// A set of one task, because dropping a `JoinHandle` would leave it running.
 #[derive(Debug)]
 #[must_use = "dropping the handle stops the solver"]
-pub struct SolverHandle(JoinHandle<()>);
+pub struct SolverHandle(JoinSet<()>);
 
 impl SolverHandle {
     /// Stop the listener, returning once its port is free.
     pub async fn stop(mut self) {
-        self.0.abort();
-        // The task never fails, so its only outcome is cancellation.
-        drop((&mut self.0).await);
-    }
-}
-
-impl Drop for SolverHandle {
-    fn drop(&mut self) {
-        self.0.abort();
+        self.0.shutdown().await;
     }
 }
 
@@ -44,19 +36,18 @@ where
     H: Fn(TcpStream) -> F + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    SolverHandle(tokio::spawn(async move {
-        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut handle = JoinSet::new();
+    handle.spawn(async move {
+        let mut connections = JoinSet::new();
         loop {
-            // The semaphore is never closed, so this always yields a permit.
-            let permit = Arc::clone(&connections).acquire_owned().await;
+            if connections.len() == MAX_CONNECTIONS {
+                connections.join_next().await;
+            }
             match listener.accept().await {
                 Ok((stream, address)) => {
                     let connection =
                         handle_connection(stream).instrument(debug_span!("connection", %address));
-                    tokio::spawn(async move {
-                        drop(time::timeout(CONNECTION_TIMEOUT, connection).await);
-                        drop(permit);
-                    });
+                    connections.spawn(time::timeout(CONNECTION_TIMEOUT, connection));
                 }
                 // A failed accept is usually transient (the process is out of file
                 // descriptors, say). Ending the task would fail every later
@@ -67,7 +58,8 @@ where
                 }
             }
         }
-    }))
+    });
+    SolverHandle(handle)
 }
 
 #[cfg(test)]

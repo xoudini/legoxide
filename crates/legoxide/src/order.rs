@@ -141,7 +141,7 @@ impl<'a> Order<'a> {
 
         let chain = X509Certificate::from_pem_chain(pem.as_bytes())?;
         if chain.is_empty() {
-            return Err(Error::Protocol("the CA sent no certificate".into()));
+            return Err(Error::Protocol("the CA sent no certificate".to_owned()));
         }
 
         Ok(Certificate { chain, private_key })

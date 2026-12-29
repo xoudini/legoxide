@@ -19,11 +19,11 @@ pub struct X509Certificate {
 impl X509Certificate {
     /// Parse a certificate from DER-encoded bytes.
     pub fn from_der(der: &[u8]) -> Result<Self> {
-        let invalid = |reason: String| Error::Crypto(format!("invalid X.509 DER: {reason}").into());
+        let invalid = |reason: &str| Error::Crypto(format!("invalid X.509 DER: {reason}"));
         let (rest, certificate) =
-            x509_parser::parse_x509_certificate(der).map_err(|e| invalid(e.to_string()))?;
+            x509_parser::parse_x509_certificate(der).map_err(|e| invalid(&e.to_string()))?;
         if !rest.is_empty() {
-            return Err(invalid("trailing bytes after the certificate".into()));
+            return Err(invalid("trailing bytes after the certificate"));
         }
 
         let common_name = |name: &x509_parser::x509::X509Name<'_>| {
@@ -54,8 +54,8 @@ impl X509Certificate {
     /// Parse a PEM-encoded certificate chain. Returns one [`X509Certificate`] per
     /// `CERTIFICATE` block, in the order they appear.
     pub fn from_pem_chain(pem: &[u8]) -> Result<Vec<Self>> {
-        let blocks = pem::parse_many(pem)
-            .map_err(|e| Error::Crypto(format!("failed to parse PEM: {e}").into()))?;
+        let blocks =
+            pem::parse_many(pem).map_err(|e| Error::Crypto(format!("invalid PEM: {e}")))?;
         blocks
             .into_iter()
             .filter(|b| b.tag() == "CERTIFICATE")
@@ -103,7 +103,7 @@ impl X509Certificate {
     /// What [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html#section-4.1) knows it by.
     pub(crate) fn identifier(&self) -> Result<CertificateIdentifier<'static>> {
         let der = CertificateDer::from(self.to_der());
-        CertificateIdentifier::try_from(&der).map_err(|reason| Error::Crypto(reason.into()))
+        CertificateIdentifier::try_from(&der).map_err(Error::Crypto)
     }
 
     /// Start of validity (`notBefore`).

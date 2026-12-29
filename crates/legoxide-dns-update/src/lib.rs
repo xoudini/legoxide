@@ -22,7 +22,8 @@ const TTL: u32 = 600;
 /// A provider of [`dns_update`], as a [`DnsProvider`].
 ///
 /// DuckDNS, DDNSS and Hurricane Electric cannot be used: they hold one record for each name, and
-/// dns-update refuses to add to it.
+/// dns-update refuses to add to it. FreeMyIP replaces the one it holds, so a domain and its
+/// wildcard need an order each there.
 #[derive(Clone)]
 pub struct DnsUpdate(DnsUpdater);
 

@@ -128,26 +128,20 @@ pub trait Solver: Send + Sync {
     async fn cleanup(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
-macro_rules! solver_for_pointers {
-    ($($pointer:ident),+) => {$(
-        #[async_trait::async_trait]
-        impl<S: Solver + ?Sized> Solver for $pointer<S> {
-            fn challenge_type(&self) -> ChallengeType {
-                (**self).challenge_type()
-            }
+#[async_trait::async_trait]
+impl<S: Solver + ?Sized> Solver for Arc<S> {
+    fn challenge_type(&self) -> ChallengeType {
+        (**self).challenge_type()
+    }
 
-            async fn present(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
-                (**self).present(challenge).await
-            }
+    async fn present(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
+        (**self).present(challenge).await
+    }
 
-            async fn cleanup(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
-                (**self).cleanup(challenge).await
-            }
-        }
-    )+};
+    async fn cleanup(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
+        (**self).cleanup(challenge).await
+    }
 }
-
-solver_for_pointers!(Arc, Box);
 
 #[cfg(test)]
 mod tests {

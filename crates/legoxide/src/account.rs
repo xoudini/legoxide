@@ -220,7 +220,7 @@ impl Account {
 
         let window = info.suggested_window.start.into()..info.suggested_window.end.into();
         if window.is_empty() {
-            return Err(Error::Protocol("the renewal window is empty".into()));
+            return Err(Error::Protocol("the renewal window is empty".to_owned()));
         }
 
         Ok(Some(RenewalInfo {

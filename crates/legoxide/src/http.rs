@@ -1,6 +1,6 @@
 use crate::{
     X509Certificate,
-    error::{Error, ErrorType, Problem, SubProblem, TransportError},
+    error::{Error, ErrorType, Problem, Result, SubProblem},
 };
 use bytes::Bytes;
 use http::{
@@ -24,7 +24,7 @@ use rustls::ClientConfig;
 use rustls_platform_verifier::Verifier;
 use std::{
     error::Error as StdError,
-    io,
+    iter,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -63,19 +63,18 @@ pub struct Client {
 impl Client {
     /// Trusts `roots` on top of the system's trust store, and takes its proxies from the
     /// environment.
-    pub fn new(roots: &[X509Certificate]) -> Result<Self, TransportError> {
+    pub fn new(roots: &[X509Certificate]) -> Result<Self> {
         Self::with_proxies(roots, Matcher::from_env())
     }
 
-    fn with_proxies(roots: &[X509Certificate], proxies: Matcher) -> Result<Self, TransportError> {
-        let other = |error: rustls::Error| TransportError::new(&error, false);
+    fn with_proxies(roots: &[X509Certificate], proxies: Matcher) -> Result<Self> {
         let provider = crate::crypto_provider();
         let roots = roots.iter().map(|root| root.to_der().to_vec().into());
-        let verifier =
-            Verifier::new_with_extra_roots(roots, Arc::clone(&provider)).map_err(other)?;
+        let verifier = Verifier::new_with_extra_roots(roots, Arc::clone(&provider))
+            .map_err(|error| transport(&error))?;
         let tls = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(other)?
+            .map_err(|error| transport(&error))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
@@ -103,34 +102,24 @@ impl Client {
 
     /// Sends `request` and reads the whole response, naming this crate in front of any
     /// `User-Agent` the request already carries.
-    pub async fn send(
-        &self,
-        mut request: Request<Full<Bytes>>,
-    ) -> Result<Response<Bytes>, TransportError> {
+    pub async fn send(&self, mut request: Request<Full<Bytes>>) -> Result<Response<Bytes>> {
         let agent = match request.headers().get(USER_AGENT).map(HeaderValue::to_str) {
             Some(Ok(library)) => format!("{} {library}", crate::USER_AGENT),
             _ => crate::USER_AGENT.to_owned(),
         };
-        let agent = HeaderValue::try_from(agent).map_err(|e| TransportError::new(&e, false))?;
+        let agent = HeaderValue::try_from(agent).map_err(|error| transport(&error))?;
         request.headers_mut().insert(USER_AGENT, agent);
 
         let exchange = async {
             let response = self.inner.request(request).await;
-            let response =
-                response.map_err(|error| TransportError::new(&error, error.is_connect()))?;
-            let (parts, body) = response.into_parts();
-            let body = Limited::new(body, MAX_BODY_BYTES)
-                .collect()
-                .await
-                .map_err(|error| TransportError::new(&*error, false))?;
+            let (parts, body) = response.map_err(|error| transport(&error))?.into_parts();
+            let body = Limited::new(body, MAX_BODY_BYTES).collect().await;
+            let body = body.map_err(|error| transport(&*error))?;
             Ok(Response::from_parts(parts, body.to_bytes()))
         };
         time::timeout(self.timeout, exchange)
             .await
-            .unwrap_or_else(|_| {
-                let timed_out = io::Error::new(io::ErrorKind::TimedOut, "no answer in time");
-                Err(TransportError::new(&timed_out, false))
-            })
+            .unwrap_or_else(|_| Err(Error::Transport("no answer in time".to_owned())))
     }
 }
 
@@ -150,14 +139,11 @@ impl instant_acme::HttpClient for Client {
             let (parts, body) = request.into_parts();
             if client.https_only && parts.uri.scheme_str() != Some("https") {
                 let reason = format!("{} is not an https URL", parts.uri);
-                return Err(ours(Error::Protocol(reason.into())));
+                return Err(ours(Error::Protocol(reason)));
             }
             let method = parts.method.clone();
-            let body = match body.collect().await {
-                Ok(body) => body.to_bytes(),
-                Err(never) => match never {},
-            };
-            let request = Request::from_parts(parts, Full::new(body));
+            let Ok(body) = body.collect().await;
+            let request = Request::from_parts(parts, Full::new(body.to_bytes()));
 
             if method == Method::HEAD {
                 let mut next = client.nonce_at.lock().await;
@@ -181,7 +167,7 @@ impl instant_acme::HttpClient for Client {
                 time::sleep(wait.max(Duration::from_secs(asked))).await;
                 answer = client.send(request.clone()).await;
             }
-            let mut response = answer.map_err(|error| ours(error.into()))?;
+            let mut response = answer.map_err(ours)?;
 
             let status = response.status();
             if !status.is_success() {
@@ -198,41 +184,34 @@ impl instant_acme::HttpClient for Client {
                     Some(problem) => return Err(problem.into()),
                     // It takes a redirect for success, and any other body for what it asked for.
                     None => {
-                        let mut body = String::from_utf8_lossy(response.body()).into_owned();
-                        let mut end = body.len().min(MAX_ERROR_BODY_BYTES);
-                        while !body.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        body.truncate(end);
-                        let status = status.as_u16();
-                        return Err(ours(Error::UnexpectedResponse { status, body }));
+                        let mut body = response.into_body();
+                        body.truncate(MAX_ERROR_BODY_BYTES);
+                        return Err(ours(Error::UnexpectedResponse {
+                            status: status.as_u16(),
+                            body: String::from_utf8_lossy(&body).into_owned(),
+                        }));
                     }
                 }
             }
 
-            // instant-acme gets the directory and renewal information with a `GET`, and nothing
-            // else. Only the first of them has this.
-            if method == Method::GET
-                && let Ok(Directory { new_nonce }) = serde_json::from_slice(response.body())
-            {
+            // Only the directory has this.
+            if let Ok(Directory { new_nonce }) = serde_json::from_slice(response.body()) {
                 check_url(&new_nonce).map_err(ours)?;
             }
 
             // instant-acme waits as long as the CA says. A wait past its deadline ends the order
             // at once, and a number of seconds too large for a point in time makes it panic. A
             // date is not waited for at all.
-            let seconds = retry_after(&response);
-            if let Some(after) = response.headers_mut().remove(RETRY_AFTER) {
-                let after = match (seconds, method == Method::GET) {
-                    (Some(seconds), false) => Some(seconds.min(MAX_RETRY_AFTER).into()),
-                    (None, false) => None,
-                    // Nothing waits for renewal information, which stands for hours.
-                    (Some(seconds), true) => Some(seconds.min(u32::MAX.into()).into()),
-                    (None, true) => Some(after),
-                };
-                if let Some(after) = after {
-                    response.headers_mut().insert(RETRY_AFTER, after);
-                }
+            let longest = match method {
+                // Renewal information stands for hours, and nothing waits for it.
+                Method::GET => u32::MAX.into(),
+                _ => MAX_RETRY_AFTER,
+            };
+            if let Some(seconds) = retry_after(&response) {
+                let after = seconds.min(longest).into();
+                response.headers_mut().insert(RETRY_AFTER, after);
+            } else if method != Method::GET {
+                response.headers_mut().remove(RETRY_AFTER);
             }
 
             // RFC 8555 only recommends 200 in answer to a request for a nonce, and instant-acme
@@ -261,24 +240,31 @@ struct Directory {
 
 /// instant-acme panics on a directory URL or a `newNonce` URL that is not a URL, so both are
 /// looked at before it gets them.
-pub fn check_url(url: &str) -> Result<(), Error> {
+pub fn check_url(url: &str) -> Result<()> {
     match url.parse::<Uri>() {
         Ok(_) => Ok(()),
-        Err(_) => Err(Error::Protocol(format!("{url:?} is not a URL").into())),
+        Err(_) => Err(Error::Protocol(format!("{url:?} is not a URL"))),
     }
 }
 
-/// An error of instant-acme's as one of this crate's. Its text is kept where there is no closer
-/// match, so that none of its types, nor those of its dependencies, can be reached through it.
+/// Why a request got no answer: `error` and its causes, as text only, so that no other crate's
+/// error type is exposed.
+fn transport(error: &(dyn StdError + 'static)) -> Error {
+    let causes = iter::successors(Some(error), |error| (*error).source());
+    let causes: Vec<_> = causes.map(ToString::to_string).collect();
+    Error::Transport(causes.join(": "))
+}
+
+/// An error of instant-acme's as one of this crate's, or its text where there is no closer match.
 pub fn error(error: instant_acme::Error) -> Error {
     match error {
         instant_acme::Error::Api(document) => Error::Server(Box::new(problem(document))),
         instant_acme::Error::Timeout(_) => Error::Timeout,
         instant_acme::Error::Other(other) => match other.downcast::<Error>() {
             Ok(ours) => *ours,
-            Err(other) => Error::Protocol(other.to_string().into()),
+            Err(other) => Error::Protocol(other.to_string()),
         },
-        other => Error::Protocol(other.to_string().into()),
+        other => Error::Protocol(other.to_string()),
     }
 }
 
@@ -409,7 +395,7 @@ mod tests {
     use super::{Client, MAX_BODY_BYTES, MAX_ERROR_BODY_BYTES, NONCE_SPACING, canned, error};
     use crate::{
         X509Certificate,
-        error::{Error, ErrorType, TransportError},
+        error::{Error, ErrorType, Result},
     };
     use bytes::Bytes;
     use http::{Method, Request, Response, header::USER_AGENT};
@@ -431,7 +417,7 @@ mod tests {
     };
     use tokio_rustls::TlsAcceptor;
 
-    async fn get(client: &Client, url: &str) -> Result<Response<Bytes>, TransportError> {
+    async fn get(client: &Client, url: &str) -> Result<Response<Bytes>> {
         let request = Request::get(url).body(Full::default()).unwrap();
         client.send(request).await
     }
@@ -513,7 +499,7 @@ mod tests {
     }
 
     /// What instant-acme gets for a request through a client that also speaks plain `http`.
-    async fn acme(method: Method, url: &str) -> Result<BytesResponse, Error> {
+    async fn acme(method: Method, url: &str) -> Result<BytesResponse> {
         let mut client = Client::new(&[]).unwrap();
         client.https_only = false;
         client.backoff = [Duration::ZERO; 3];
@@ -551,7 +537,8 @@ mod tests {
         }
 
         // `€` is three bytes wide, and the limit is not a multiple of three.
-        assert_eq!(errors.remove(5).1.len(), MAX_ERROR_BODY_BYTES - 1);
+        let whole = "€".repeat(MAX_ERROR_BODY_BYTES / 3);
+        assert_eq!(errors.remove(5).1, whole + "\u{fffd}");
         assert_eq!(
             errors,
             [
@@ -624,7 +611,7 @@ mod tests {
         let result = acme(Method::GET, &url).await.map(|response| response.parts);
 
         assert!(
-            matches!(result, Err(Error::Protocol(ref e)) if e.to_string() == r#""not a url" is not a URL"#),
+            matches!(result, Err(Error::Protocol(ref e)) if e == r#""not a url" is not a URL"#),
             "{result:?}"
         );
     }
@@ -698,7 +685,7 @@ mod tests {
 
         let result = result.map_err(error);
         assert!(
-            matches!(result, Err(Error::Protocol(ref e)) if e.to_string().contains("not an https URL")),
+            matches!(result, Err(Error::Protocol(ref e)) if e.contains("not an https URL")),
             "{result:?}"
         );
     }
@@ -747,24 +734,15 @@ mod tests {
             "{ours:?}"
         );
 
-        // Any other is kept as text, so that no type of a dependency can be reached through it.
-        let json = serde_json::from_str::<u8>("?").unwrap_err();
-        let text = json.to_string();
+        // Any other is kept as text.
         for foreign in [
-            instant_acme::Error::Json(json),
-            instant_acme::Error::Other(Box::new(std::io::Error::other("refused"))),
             instant_acme::Error::Str("no order URL found"),
+            instant_acme::Error::Other("no order URL found".into()),
         ] {
-            let Error::Protocol(cause) = error(foreign) else {
-                panic!("anything else is a protocol error");
-            };
-            assert!(cause.downcast_ref::<serde_json::Error>().is_none());
-            assert!(cause.downcast_ref::<std::io::Error>().is_none());
+            let foreign = error(foreign);
             assert!(
-                [&*text, "refused", "missing data: no order URL found"]
-                    .iter()
-                    .any(|expected| cause.to_string().contains(expected)),
-                "{cause}"
+                matches!(foreign, Error::Protocol(ref text) if text.ends_with("no order URL found")),
+                "{foreign:?}"
             );
         }
     }
@@ -778,7 +756,7 @@ mod tests {
 
         let error = get(&client, &url).await.unwrap_err();
 
-        assert!(error.is_timeout(), "{error}");
+        assert_eq!(error.to_string(), "request failed: no answer in time");
     }
 
     #[tokio::test]
@@ -792,7 +770,8 @@ mod tests {
         let refused = get(&client, &url).await.unwrap_err();
 
         assert_eq!(accepted.body().len(), MAX_BODY_BYTES);
-        assert_eq!(refused.to_string(), "length limit exceeded");
+        let refused = refused.to_string();
+        assert_eq!(refused, "request failed: length limit exceeded");
     }
 
     #[tokio::test]
@@ -827,9 +806,9 @@ mod tests {
         let refused = get(&client(&[]), &url).await.unwrap_err();
         let accepted = get(&client(&[root]), &url).await.unwrap();
 
-        assert!(refused.is_connect(), "{refused}");
+        // The reason is a cause of the error that hyper returns.
         assert!(
-            refused.to_string().contains("invalid peer certificate"),
+            refused.to_string().contains(": invalid peer certificate"),
             "{refused}"
         );
         assert_eq!(accepted.status(), 200);
