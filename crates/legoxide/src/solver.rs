@@ -113,14 +113,23 @@ impl Challenge {
 /// Answers one type of challenge.
 ///
 /// Implement it with the re-exported [`macro@async_trait`]; no `async-trait` dependency is needed.
-/// The challenges of an order are presented at the same time.
+/// An order presents its challenges one after the other, up to the first that fails. It waits for
+/// all of them at the same time, and cleans them up at the same time.
 #[async_trait::async_trait]
 pub trait Solver: Send + Sync {
     /// The type of challenge this solver answers.
     fn challenge_type(&self) -> ChallengeType;
 
-    /// Makes the answer to `challenge` available to the CA.
+    /// Makes the answer to `challenge` available to the CA. This is never cut off, so what can
+    /// take long belongs in [`Solver::wait`].
     async fn present(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>>;
+
+    /// Waits until the CA can find the answer, such as a DNS record that takes a while to reach
+    /// every nameserver. Cut off if the order is dropped or another challenge fails. By default,
+    /// there is nothing to wait for.
+    async fn wait(&self, _challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
+        Ok(())
+    }
 
     /// Removes the answer again. Called after [`Solver::present`], whether or not it succeeded,
     /// so it must tolerate a challenge that was never stored. An error is logged, and does not
@@ -136,6 +145,10 @@ impl<S: Solver + ?Sized> Solver for Arc<S> {
 
     async fn present(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
         (**self).present(challenge).await
+    }
+
+    async fn wait(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
+        (**self).wait(challenge).await
     }
 
     async fn cleanup(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {

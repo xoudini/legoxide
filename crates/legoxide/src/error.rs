@@ -35,7 +35,8 @@ pub enum Error {
         /// The challenge types the CA offers for it
         offered: Vec<ChallengeType>,
     },
-    /// A solver could not present its challenge. A failed cleanup is logged, not returned.
+    /// A solver could not present its challenge, or its wait failed. A failed cleanup is logged,
+    /// not returned.
     Solver {
         /// The name the challenge is for
         name: String,

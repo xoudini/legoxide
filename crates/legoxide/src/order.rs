@@ -4,13 +4,13 @@ use crate::{
     http,
     solver::{Challenge, ChallengeType, Solver},
 };
-use futures_util::future::join_all;
+use futures_util::future::try_join_all;
 use instant_acme::{
     AuthorizationStatus, CertificateIdentifier, ChallengeStatus, Identifier, NewOrder, OrderStatus,
     RetryPolicy,
 };
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
-use tokio::{sync::oneshot, time};
+use tokio::{sync::mpsc, time};
 use tracing::{Instrument as _, Span, info, instrument, warn};
 
 /// How long the CA gets to validate the challenges, and then again to issue the certificate: enough
@@ -91,9 +91,9 @@ impl<'a> Order<'a> {
     /// Obtains the certificate: presents a challenge for every name, has the CA validate them,
     /// cleans up, and has the certificate issued.
     ///
-    /// The challenges are presented and cleaned up in a task of their own, so dropping this
-    /// future does not leave a challenge behind: every `present` that has started runs to its
-    /// end and is then cleaned up, unless a solver panics or the runtime shuts down first.
+    /// Each challenge is presented and cleaned up in a task of its own, so dropping this future
+    /// does not leave one behind: a `present` that has started runs to its end and is then
+    /// cleaned up, unless it panics or the runtime shuts down first.
     #[instrument(skip_all, fields(names = ?self.names))]
     pub async fn obtain(self) -> Result<Certificate> {
         if self.names.is_empty() {
@@ -154,7 +154,6 @@ async fn validate(order: &mut instant_acme::Order, solvers: &[Arc<dyn Solver>]) 
     // The type of the challenge to answer for each authorization, by the authorization's URL.
     let mut chosen = HashMap::new();
     let mut challenges = Vec::new();
-    let mut names = Vec::new();
 
     let mut authorizations = order.authorizations();
     while let Some(authorization) = authorizations.next().await {
@@ -188,48 +187,42 @@ async fn validate(order: &mut instant_acme::Order, solvers: &[Arc<dyn Solver>]) 
         let key_authorization = challenge.key_authorization();
         let challenge =
             Challenge::new(domain, &challenge.token, key_authorization.as_str()).wildcard(wildcard);
-        challenges.push((Arc::clone(solver), challenge));
-        names.push(name);
+        challenges.push((Arc::clone(solver), name, challenge));
     }
 
-    // In a task, so that a `present` under way finishes and is cleaned up even if `obtain` is
-    // dropped: cut off, it can leave behind what `cleanup` cannot find.
-    let (report, reported) = oneshot::channel();
-    let (release, released) = oneshot::channel::<()>();
-    let present_and_clean_up = async move {
-        let presents = challenges.iter().map(|(solver, c)| solver.present(c));
-        drop(report.send(join_all(presents).await));
-        // Until the CA has looked, or `obtain` is dropped.
-        drop(released.await);
-
-        let cleanups = challenges.iter().map(|(solver, c)| solver.cleanup(c));
-        for (result, (_, challenge)) in join_all(cleanups).await.into_iter().zip(&challenges) {
-            if let Err(error) = result {
-                warn!(domain = challenge.domain(), %error, "solver cleanup failed");
-            }
-        }
-    };
-    let task = tokio::spawn(present_and_clean_up.instrument(Span::current()));
-
+    let mut reports = Vec::new();
+    let mut tasks = Vec::new();
     let validated = async {
-        // Without a report, a solver panicked, which is passed on below, or the runtime is
-        // shutting down.
-        let Ok(presented) = reported.await else {
-            return Err(Error::Timeout);
-        };
-        let mut failures = presented
-            .into_iter()
-            .zip(names)
-            .filter_map(|(result, name)| {
-                let source = result.err()?;
-                Some(Error::Solver { name, source })
-            });
-        if let Some(first) = failures.next() {
-            for error in failures {
-                warn!(%error, "another challenge could not be presented either");
-            }
-            return Err(first);
+        for (solver, name, challenge) in challenges.clone() {
+            // In a task, so that a `present` under way finishes and is cleaned up even if `obtain`
+            // is dropped: cut off, it can leave behind what `cleanup` cannot find.
+            let (report, mut reported) = mpsc::channel(1);
+            let task = async move {
+                let result = solver.present(&challenge).await;
+                let result = result.map_err(|source| Error::Solver { name, source });
+                drop(report.send(result).await);
+                // Until the CA has looked, or `obtain` is dropped.
+                report.closed().await;
+
+                if let Err(error) = solver.cleanup(&challenge).await {
+                    warn!(domain = challenge.domain(), %error, "solver cleanup failed");
+                }
+            };
+            tasks.push(tokio::spawn(task.instrument(Span::current())));
+            let result = reported.recv().await;
+            reports.push(reported);
+            // Without a result, the solver panicked, which is passed on below, or the runtime is
+            // shutting down.
+            result.unwrap_or(Err(Error::Timeout))?;
         }
+
+        let waits = challenges
+            .into_iter()
+            .map(async |(solver, name, challenge)| {
+                let result = solver.wait(&challenge).await;
+                result.map_err(|source| Error::Solver { name, source })
+            });
+        try_join_all(waits).await?;
 
         let mut authorizations = order.authorizations();
         while let Some(authorization) = authorizations.next().await {
@@ -252,11 +245,14 @@ async fn validate(order: &mut instant_acme::Order, solvers: &[Arc<dyn Solver>]) 
     }
     .await;
 
-    drop(release);
-    if let Err(error) = task.await
-        && let Ok(panic) = error.try_into_panic()
-    {
-        std::panic::resume_unwind(panic);
+    // Each task cleans up now.
+    drop(reports);
+    for task in tasks {
+        if let Err(error) = task.await
+            && let Ok(panic) = error.try_into_panic()
+        {
+            std::panic::resume_unwind(panic);
+        }
     }
     validated
 }
@@ -318,7 +314,7 @@ mod tests {
         sync::Arc,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
-    use tokio::{sync::Notify, time};
+    use tokio::time;
     use x509_parser::prelude::{
         FromDer as _, GeneralName, ParsedExtension, X509CertificationRequest,
     };
@@ -601,18 +597,31 @@ mod tests {
     struct Recorder {
         type_: ChallengeType,
         log: Log,
-        /// The name it cannot present a challenge for.
-        fails_for: &'static str,
-        /// What `present` waits for, as it would for a provider.
-        provider: Option<Arc<Notify>>,
+        /// The call that fails, and the one that takes a day, as they are logged.
+        fails: &'static str,
+        slow: &'static str,
     }
 
     fn recorder(type_: ChallengeType, log: &Log) -> Recorder {
         Recorder {
             type_,
             log: Arc::clone(log),
-            fails_for: "",
-            provider: None,
+            fails: "",
+            slow: "",
+        }
+    }
+
+    impl Recorder {
+        async fn log(&self, call: String) -> Result<(), Box<dyn StdError + Send + Sync>> {
+            self.log.lock().push(call.clone());
+            if call == self.slow {
+                time::sleep(DAY).await;
+                self.log.lock().push(format!("{call} a day later"));
+            }
+            if call == self.fails {
+                return Err("it failed".into());
+            }
+            Ok(())
         }
     }
 
@@ -626,24 +635,18 @@ mod tests {
             &self,
             challenge: &Challenge,
         ) -> Result<(), Box<dyn StdError + Send + Sync>> {
-            let name = name(challenge);
             assert!(challenge.token().starts_with("token-"));
             let key_authorization = challenge
                 .key_authorization()
                 .strip_prefix(challenge.token());
             assert!(key_authorization.unwrap().starts_with('.'));
 
-            self.log
-                .lock()
-                .push(format!("present {name} {:?}", self.type_));
-            if let Some(provider) = &self.provider {
-                provider.notified().await;
-                self.log.lock().push(format!("presented {name}"));
-            }
-            if name == self.fails_for {
-                return Err("cannot present".into());
-            }
-            Ok(())
+            let name = name(challenge);
+            self.log(format!("present {name} {:?}", self.type_)).await
+        }
+
+        async fn wait(&self, challenge: &Challenge) -> Result<(), Box<dyn StdError + Send + Sync>> {
+            self.log(format!("wait {}", name(challenge))).await
         }
 
         /// Always fails, which no order may fail for.
@@ -651,8 +654,8 @@ mod tests {
             &self,
             challenge: &Challenge,
         ) -> Result<(), Box<dyn StdError + Send + Sync>> {
-            self.log.lock().push(format!("cleanup {}", name(challenge)));
-            Err("cannot clean up".into())
+            self.log(format!("cleanup {}", name(challenge))).await?;
+            Err("it failed".into())
         }
     }
 
@@ -686,6 +689,8 @@ mod tests {
             [
                 "present a.test Http01",
                 "present b.test Http01",
+                "wait a.test",
+                "wait b.test",
                 "validate a.test",
                 "validate b.test",
                 "cleanup a.test",
@@ -732,6 +737,7 @@ mod tests {
             *log.lock(),
             [
                 "present *.b.test Dns01",
+                "wait *.b.test",
                 "validate *.b.test",
                 "cleanup *.b.test",
                 "finalize a.test *.b.test",
@@ -809,32 +815,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failed_present_fails_the_order_after_everything_is_cleaned_up() {
-        // The third name's challenge was refused before, which is not why this order fails.
+    async fn a_failed_present_ends_the_order_before_the_next_one() {
+        // The last name's challenge was refused before, which is not why this order fails.
         let refused = Authorization {
             status: "invalid",
             attempted: Some("http-01".to_owned()),
-            ..pending("c.test", &["http-01"])
+            ..pending("d.test", &["http-01"])
         };
         let authorizations = vec![
             pending("a.test", &["http-01"]),
             pending("b.test", &["http-01"]),
+            pending("c.test", &["http-01"]),
             refused,
         ];
         let (account, log) = account_with(authorizations).await;
         let solver = Recorder {
-            fails_for: "b.test",
+            fails: "present b.test Http01",
             ..recorder(Http01, &log)
         };
 
-        let order = account.order(["a.test", "b.test", "c.test"]).solver(solver);
-        let error = order.obtain().await.unwrap_err();
+        let order = account.order(["a.test", "b.test", "c.test", "d.test"]);
+        let error = order.solver(solver).obtain().await.unwrap_err();
 
         assert!(
             matches!(
                 error,
                 Error::Solver { ref name, ref source }
-                    if name == "b.test" && source.to_string() == "cannot present"
+                    if name == "b.test" && source.to_string() == "it failed"
             ),
             "{error:?}"
         );
@@ -845,6 +852,62 @@ mod tests {
                 "present b.test Http01",
                 "cleanup a.test",
                 "cleanup b.test",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_wait_ends_the_order_and_the_other_waits() {
+        let authorizations = vec![
+            pending("a.test", &["http-01"]),
+            pending("b.test", &["http-01"]),
+        ];
+        let (account, log) = account_with(authorizations).await;
+        let solver = Recorder {
+            fails: "wait b.test",
+            slow: "wait a.test",
+            ..recorder(Http01, &log)
+        };
+
+        let order = account.order(["a.test", "b.test"]).solver(solver);
+        let error = order.obtain().await.unwrap_err();
+
+        assert!(
+            matches!(error, Error::Solver { ref name, .. } if name == "b.test"),
+            "{error:?}"
+        );
+        assert_eq!(
+            log.lock()[2..],
+            [
+                "wait a.test",
+                "wait b.test",
+                "cleanup a.test",
+                "cleanup b.test"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_cleanup_does_not_hold_up_the_others() {
+        let authorizations = vec![
+            pending("a.test", &["http-01"]),
+            pending("b.test", &["http-01"]),
+        ];
+        let (account, log) = account_with(authorizations).await;
+        let solver = Recorder {
+            slow: "cleanup a.test",
+            ..recorder(Http01, &log)
+        };
+
+        let order = account.order(["a.test", "b.test"]).solver(solver);
+        order.obtain().await.unwrap();
+
+        assert_eq!(
+            log.lock()[6..9],
+            [
+                "cleanup a.test",
+                "cleanup b.test",
+                "cleanup a.test a day later"
             ]
         );
     }
@@ -880,7 +943,7 @@ mod tests {
         assert_eq!(problem.type_, ErrorType::Unauthorized);
         assert_eq!(problem.detail.as_deref(), Some("refused"));
         // The authorization the CA is still validating is left to it.
-        assert_eq!(log.lock()[4..], ["cleanup a.test", "cleanup b.test"]);
+        assert_eq!(log.lock()[6..], ["cleanup a.test", "cleanup b.test"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -897,10 +960,7 @@ mod tests {
 
         assert!(matches!(error, Error::Timeout), "{error:?}");
         assert_eq!(started.elapsed(), super::PATIENCE);
-        assert_eq!(
-            *log.lock(),
-            ["present a.test Http01", "validate a.test", "cleanup a.test",]
-        );
+        assert_eq!(log.lock()[2..], ["validate a.test", "cleanup a.test"]);
     }
 
     /// With the longest wait that the HTTP client lets a CA ask for.
@@ -917,25 +977,52 @@ mod tests {
         order.obtain().await.unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_present_under_way_finishes_and_is_cleaned_up_when_obtain_is_dropped() {
-        let (account, log) = account_with(vec![pending("a.test", &["dns-01"])]).await;
-        let provider = Arc::new(Notify::new());
+    /// What is logged for two names within a second of `obtain` being dropped, and within a day.
+    async fn dropped_during(slow: &'static str) -> [Vec<String>; 2] {
+        let authorizations = vec![
+            pending("a.test", &["dns-01"]),
+            pending("b.test", &["dns-01"]),
+        ];
+        let (account, log) = account_with(authorizations).await;
         let solver = Recorder {
-            provider: Some(Arc::clone(&provider)),
+            slow,
             ..recorder(Dns01, &log)
         };
 
-        let obtain = account.order(["a.test"]).solver(solver).obtain();
+        let obtain = account.order(["a.test", "b.test"]).solver(solver).obtain();
         assert!(time::timeout(Duration::from_secs(1), obtain).await.is_err());
-        assert_eq!(*log.lock(), ["present a.test Dns01"]);
 
-        provider.notify_one();
         time::sleep(Duration::from_secs(1)).await;
+        let soon = log.lock().clone();
+        time::sleep(DAY).await;
+        [soon, log.lock().clone()]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_present_under_way_finishes_and_is_cleaned_up_when_obtain_is_dropped() {
+        let [soon, later] = dropped_during("present a.test Dns01").await;
+
+        assert_eq!(soon, ["present a.test Dns01"]);
         assert_eq!(
-            *log.lock(),
-            ["present a.test Dns01", "presented a.test", "cleanup a.test"]
+            later[1..],
+            ["present a.test Dns01 a day later", "cleanup a.test"]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_when_obtain_is_dropped() {
+        let [soon, later] = dropped_during("wait a.test").await;
+
+        assert_eq!(
+            soon[2..],
+            [
+                "wait a.test",
+                "wait b.test",
+                "cleanup a.test",
+                "cleanup b.test"
+            ]
+        );
+        assert_eq!(later, soon);
     }
 
     #[tokio::test(start_paused = true)]
@@ -955,7 +1042,7 @@ mod tests {
             matches!(error, Error::Server(ref e) if e.type_ == ErrorType::RateLimited),
             "{error:?}"
         );
-        assert_eq!(log.lock()[2..], ["cleanup a.test"]);
+        assert_eq!(log.lock()[3..], ["cleanup a.test"]);
     }
 
     #[tokio::test(start_paused = true)]

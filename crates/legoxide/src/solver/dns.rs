@@ -146,8 +146,8 @@ impl Display for Dns01Error {
 #[derive(Clone, Debug)]
 pub struct Dns01Solver<P> {
     provider: P,
-    // The zone and the record of each token. Locked for as long as the provider is called.
-    records: Arc<Mutex<HashMap<String, (String, String)>>>,
+    // By their challenge's token. Locked for as long as the provider is called.
+    records: Arc<Mutex<HashMap<String, Record>>>,
     // None are the system's.
     resolvers: Vec<SocketAddr>,
     // None are looked for in DNS.
@@ -156,6 +156,14 @@ pub struct Dns01Solver<P> {
     nameserver_port: u16,
     propagation_timeout: Duration,
     propagation_interval: Duration,
+}
+
+/// A record that the provider made, and the handle it gave for deleting it.
+#[derive(Clone, Debug, Default)]
+struct Record {
+    zone: String,
+    fqdn: String,
+    handle: String,
 }
 
 impl<P: DnsProvider> Dns01Solver<P> {
@@ -363,13 +371,21 @@ impl<P: DnsProvider> Solver for Dns01Solver<P> {
         let zone = self.zone(&fqdn).await?;
 
         let mut records = self.records.lock().await;
-        let record = in_time(self.provider.create_record(&zone, &fqdn, &value)).await?;
-        // Kept before waiting, so that the record is cleaned up if the wait fails.
-        records.insert(challenge.token().to_owned(), (zone.clone(), record));
-        drop(records);
+        let handle = in_time(self.provider.create_record(&zone, &fqdn, &value)).await?;
+        let record = Record { zone, fqdn, handle };
+        records.insert(challenge.token().to_owned(), record);
 
-        if !self.propagation_timeout.is_zero() {
+        Ok(())
+    }
+
+    #[instrument(skip_all, fields(domain = %challenge.domain(), token = %challenge.token()))]
+    async fn wait(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let record = self.records.lock().await.get(challenge.token()).cloned();
+        if let Some(Record { zone, fqdn, .. }) = record
+            && !self.propagation_timeout.is_zero()
+        {
             info!(%fqdn, "waiting for the zone's nameservers to serve the record");
+            let value = challenge.dns_value();
             self.propagated(&zone, &fqdn, &value).await?;
         }
 
@@ -379,11 +395,11 @@ impl<P: DnsProvider> Solver for Dns01Solver<P> {
     #[instrument(skip_all, fields(domain = %challenge.domain(), token = %challenge.token()))]
     async fn cleanup(&self, challenge: &Challenge) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut records = self.records.lock().await;
-        let Some((zone, record)) = records.remove(challenge.token()) else {
+        let Some(record) = records.remove(challenge.token()) else {
             return Ok(());
         };
 
-        in_time(self.provider.delete_record(&zone, &record)).await
+        in_time(self.provider.delete_record(&record.zone, &record.handle)).await
     }
 }
 
@@ -500,16 +516,17 @@ mod tests {
     }
 
     fn solver(resolver: SocketAddr) -> Dns01Solver<Memory> {
-        Dns01Solver::new(Memory::default())
-            .propagation_timeout(Duration::ZERO)
-            .resolvers([resolver])
+        Dns01Solver::new(Memory::default()).resolvers([resolver])
     }
 
     #[tokio::test]
     async fn present_then_cleanup_deletes_the_created_record() {
         let solver = solver(names(&["example.com"], |_| None).await);
+        // The zone has no nameserver to ask.
+        let solver = solver.propagation_timeout(Duration::ZERO);
 
         solver.present(&challenge("www.example.com")).await.unwrap();
+        solver.wait(&challenge("www.example.com")).await.unwrap();
         solver.cleanup(&challenge("www.example.com")).await.unwrap();
 
         assert_eq!(
@@ -668,16 +685,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn present_waits_until_every_nameserver_has_the_record() {
+    async fn wait_ends_once_every_nameserver_has_the_record() {
         // The second nameserver is asked once the first has it, so this takes three checks.
         let solver = zone(|question| Ok([false, true, false, true, true][question])).await;
         let interval = Duration::from_millis(50);
         let solver = solver
             .propagation_timeout(Duration::from_secs(5))
             .propagation_interval(interval);
+        solver.present(&challenge("example.com")).await.unwrap();
         let started = Instant::now();
 
-        solver.present(&challenge("example.com")).await.unwrap();
+        solver.wait(&challenge("example.com")).await.unwrap();
 
         // An interval goes before each of them, the first included.
         assert!(started.elapsed() >= 3 * interval);
@@ -703,11 +721,12 @@ mod tests {
                 .propagation_timeout(Duration::from_millis(500))
                 .propagation_interval(Duration::from_millis(10));
 
-            let presented = solver.present(&challenge("example.com")).await;
+            solver.present(&challenge("example.com")).await.unwrap();
+            let waited = solver.wait(&challenge("example.com")).await;
             solver.cleanup(&challenge("example.com")).await.unwrap();
 
             assert_eq!(
-                presented.unwrap_err().to_string(),
+                waited.unwrap_err().to_string(),
                 format!(
                     "timed out waiting for _acme-challenge.example.com to propagate: {missing}"
                 )
@@ -825,9 +844,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_of_an_unknown_token_asks_nothing() {
+    async fn nothing_is_asked_for_an_unknown_token() {
         let solver = solver(names(&[], |_| None).await);
 
+        solver.wait(&challenge("example.com")).await.unwrap();
         solver.cleanup(&challenge("example.com")).await.unwrap();
 
         assert_eq!(*solver.provider.0.lock(), [""; 0]);

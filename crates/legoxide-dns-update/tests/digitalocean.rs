@@ -22,6 +22,7 @@ async fn present_and_clean_up_a_name_with_its_wildcard() {
     let [name, wildcard] = ["name", "wildcard"].map(|t| Challenge::new(&domain, t, t));
 
     let presented = join!(solver.present(&name), solver.present(&wildcard));
+    let waited = join!(solver.wait(&name), solver.wait(&wildcard));
     let both = records().await;
     let first = solver.cleanup(&name).await;
     let one = records().await;
@@ -29,7 +30,9 @@ async fn present_and_clean_up_a_name_with_its_wildcard() {
     let none = records().await;
 
     // Not before now, so that a failure leaves no record behind.
-    presented.0.and(presented.1).and(first).and(second).unwrap();
+    presented.0.and(presented.1).unwrap();
+    waited.0.and(waited.1).unwrap();
+    first.and(second).unwrap();
     let counts = [both, one, none].map(|records| records.unwrap().len());
     assert_eq!(counts, [2, 1, 0]);
 }
