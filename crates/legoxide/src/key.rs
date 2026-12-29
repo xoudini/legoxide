@@ -133,6 +133,11 @@ impl PrivateKey {
         self.0.serialized_der()
     }
 
+    /// The public key, as a certificate holds it.
+    pub(crate) fn public_key(&self) -> &[u8] {
+        self.0.public_key_raw()
+    }
+
     /// Whether this can be an account key.
     pub(crate) fn is_ec_p256(&self) -> bool {
         self.0.is_compatible(&PKCS_ECDSA_P256_SHA256)

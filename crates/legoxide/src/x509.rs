@@ -1,4 +1,7 @@
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    key::PrivateKey,
+};
 use aws_lc_rs::digest;
 use instant_acme::CertificateIdentifier;
 use rustls::pki_types::CertificateDer;
@@ -9,6 +12,7 @@ use x509_parser::prelude::GeneralName;
 #[derive(Clone, Debug)]
 pub struct X509Certificate {
     der: Vec<u8>,
+    public_key: Vec<u8>,
     subject_common_name: Option<String>,
     issuer_common_name: Option<String>,
     subject_alt_names: Vec<String>,
@@ -43,6 +47,7 @@ impl X509Certificate {
 
         Ok(Self {
             der: der.to_vec(),
+            public_key: certificate.public_key().subject_public_key.data.to_vec(),
             subject_common_name: common_name(certificate.subject()),
             issuer_common_name: common_name(certificate.issuer()),
             subject_alt_names,
@@ -116,6 +121,13 @@ impl X509Certificate {
     #[must_use]
     pub const fn not_after(&self) -> SystemTime {
         self.not_after
+    }
+
+    /// Whether `key` is the key of this certificate, which two files that were written one after
+    /// the other do not promise.
+    #[must_use]
+    pub fn has_key(&self, key: &PrivateKey) -> bool {
+        self.public_key == key.public_key()
     }
 }
 
@@ -225,6 +237,23 @@ mod tests {
         let without = rcgen::CertificateParams::default().self_signed(&key);
         let without = X509Certificate::from_der(without.unwrap().der()).unwrap();
         assert!(matches!(without.identifier(), Err(Error::Crypto(_))));
+    }
+
+    #[test]
+    fn a_certificate_has_its_own_key_and_no_other() {
+        let keys = ["ecdsa_p-256", "ecdsa_p-384", "rsa_2048"].map(|name| {
+            let pem = std::fs::read(format!("../../pebble/data/{name}.pem")).unwrap();
+            PrivateKey::from_pem(&pem).unwrap()
+        });
+        for (own, key) in keys.iter().enumerate() {
+            let pair = rcgen::KeyPair::try_from(key.to_der()).unwrap();
+            let certificate = rcgen::CertificateParams::default().self_signed(&pair);
+            let certificate = X509Certificate::from_der(certificate.unwrap().der()).unwrap();
+
+            for (other, key) in keys.iter().enumerate() {
+                assert_eq!(certificate.has_key(key), own == other, "{own} {other}");
+            }
+        }
     }
 
     #[test]
