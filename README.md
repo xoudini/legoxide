@@ -80,9 +80,8 @@ cargo test --all-features
 
 The unit tests alone need no Docker: `cargo test --lib --all-features`. Behind an HTTP proxy, set
 `NO_PROXY=127.0.0.1,localhost` for either.
-`cargo run --example pebble` issues a certificate end-to-end against that same local stack. The live
-test against DigitalOcean is `#[ignore]`d, and names the environment variables it needs. The tests
-that drive the crate's own `Http01Solver` and `TlsAlpn01Solver` against Pebble run only when
+`cargo run --example pebble` issues a certificate end-to-end against that same local stack. The
+tests that drive the crate's own `Http01Solver` and `TlsAlpn01Solver` against Pebble run only when
 `LEGOXIDE_HOST_IP` is set to an address at which the containers reach the test process (CI uses the
 compose network gateway), and are skipped otherwise.
 

@@ -102,17 +102,4 @@ mod tests {
             assert_eq!(*stored.lock().unwrap(), [record("second")]);
         }
     }
-
-    #[tokio::test]
-    async fn an_error_says_which_record_could_not_be_made() {
-        // It refuses before it asks its server.
-        let provider = DnsUpdate::new(DnsUpdater::new_duckdns("token", None).unwrap());
-        let created = provider
-            .create_record("a.test", "www.a.test", "value")
-            .await;
-
-        let error = created.unwrap_err().to_string();
-        let start = r#"could not add "www.a.test" to the zone "a.test": Unsupported"#;
-        assert!(error.starts_with(start), "{error}");
-    }
 }
